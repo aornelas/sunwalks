@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 process.env.DATABASE_URL ??= "postgres://test@localhost/unused";
 const { decodeButton, encodeButton, imageOf, isFromOwner, largestPhoto, secretMatches, telegramApi } = await import("../src/lib/telegram");
-const { conversationText, headingOf, isComplete, kindOf, placeKeyboard, planMessage, reportStatus, scheduleText, spotsText, weekdaysText, weeklySummaryText, withStatus } =
+const { conversationText, headingOf, isComplete, kindOf, parseQuickReport, placeKeyboard, planMessage, reportStatus, scheduleText, spotsText, weekdaysText, weeklySummaryText, withStatus } =
   await import("../src/lib/walk-buddy");
 const { zonedTimeToInstant } = await import("../src/lib/dates");
 const { STAY_IN } = await import("../src/lib/place-scores");
@@ -83,6 +83,25 @@ test("the place buttons put last night's suggestions first and Home last, two to
   );
   assert.deepEqual(decodeButton(keyboard.inline_keyboard[0][0].callback_data), { kind: "walk", date: "2026-10-30", spotId: 3 });
   assert.deepEqual(decodeButton(keyboard.inline_keyboard[1][1].callback_data), { kind: "stay", date: "2026-10-30" });
+});
+
+test("a caption that's only a rating, or a known place and a rating, is a quick report", () => {
+  const names = ["Twin Peaks", "Crissy Field", "Pier", "Pier 4"];
+  const parse = (caption: string) => parseQuickReport(caption, names);
+
+  for (const n of [1, 2, 3, 4, 5]) assert.deepEqual(parse(String(n)), { place: null, rating: n });
+  assert.deepEqual(parse(" 4\n"), { place: null, rating: 4 });
+  for (const caption of ["Twin Peaks, 5", "twin peaks,5", "Twin  Peaks 5", "Twin Peaks , 5", "Twin Peaks\n5"]) {
+    assert.deepEqual(parse(caption), { place: "Twin Peaks", rating: 5 }, caption);
+  }
+  assert.deepEqual(parse("home, 3"), { place: STAY_IN, rating: 3 });
+  assert.deepEqual(parse("Pier 4, 2"), { place: "Pier 4", rating: 2 });
+  assert.equal(parse("Pier 4"), null, "a spot's name ending in a number isn't a rating");
+});
+
+test("any other caption is left to Claude", () => {
+  const others = ["", " ", "0", "6", "10", "45", "4.5", "-4", "4, windy", "took it at 7:5", "Twin Peaks", "Twin Peaks, 6", "Twin Peaks 15", "Twin Peaks5", "New Overlook, 5", "yesterday 4", "Slept in, 3"];
+  for (const caption of others) assert.equal(parseQuickReport(caption, ["Twin Peaks"]), null, caption);
 });
 
 function report(overrides: Partial<MorningReport>): MorningReport {

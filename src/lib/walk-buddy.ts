@@ -4,9 +4,10 @@
 // question; nothing is logged until the morning happens.
 //
 // Morning: a report is a photo, a place (one of the spots, or Home for a
-// window view) and a 1–5 rating. The owner sends the photo with whatever
-// words they like; Claude logs what the words say, and the code asks for
-// anything still missing with buttons. A morning with no report stays
+// window view) and a 1–5 rating. The short way is a photo captioned "4"
+// (at last night's pick) or "Twin Peaks, 4", which the code logs itself.
+// Any other words go to Claude, which logs what they say, and the code asks
+// for anything still missing with buttons. A morning with no report stays
 // unreported, never "slept in": only the owner says that, with the button
 // on the late-morning nudge or in words.
 //
@@ -38,7 +39,7 @@ import {
 } from "./dates";
 import { env } from "./env";
 import { loadMornings, type MorningRecord } from "./mornings";
-import { getPhotoSource } from "./photo-source";
+import { getPhotoSource, normalizePlace } from "./photo-source";
 import { SPOT_KINDS, STAY_IN, type SpotKind } from "./place-scores";
 import { planningStartDate } from "./planning";
 import { recommendModel, recommendWalk, type Recommendation } from "./recommend";
@@ -209,6 +210,22 @@ export async function morningReport(date: string): Promise<MorningReport> {
   };
 }
 
+/**
+ * A caption that is only a rating ("4"), or one of the places and a rating
+ * ("Twin Peaks, 4"). Null for anything else, which is Claude's to read.
+ */
+export function parseQuickReport(caption: string, spotNames: string[]): { place: string | null; rating: number } | null {
+  const text = normalizePlace(caption)?.toLowerCase();
+  if (!text) return null;
+  if (/^[1-5]$/.test(text)) return { place: null, rating: Number(text) };
+  const places = [...spotNames, STAY_IN];
+  // A spot can end in a number ("Pier 4"): its name alone isn't a rating.
+  if (places.some((p) => p.toLowerCase() === text)) return null;
+  const match = /^(.+?)(?: ?, ?| )([1-5])$/.exec(text);
+  const place = match && places.find((p) => p.toLowerCase() === match[1]);
+  return place ? { place, rating: Number(match[2]) } : null;
+}
+
 /** A report is done with a photo, a place and a rating, or once the owner says they slept in. */
 export function isComplete(r: MorningReport): boolean {
   return r.sleptIn || (r.photos > 0 && r.place != null && r.rating != null);
@@ -258,6 +275,15 @@ async function keyboardFor(r: MorningReport): Promise<InlineKeyboard> {
   if (!r.place) return placeKeyboard(r.date, await listSpots(), await suggestedFor(r.date));
   if (r.rating == null) return ratingKeyboard(r.date);
   return { inline_keyboard: [] };
+}
+
+/**
+ * The spot recommended for a morning, for a caption that's only a rating.
+ * A plan remade on a later day isn't one the owner could have followed.
+ */
+async function recommendedFor(date: string): Promise<string | null> {
+  const [plan] = await db.select().from(recommendations).where(eq(recommendations.date, date)).limit(1);
+  return plan && localDayKey(plan.createdAt, env.timezone) <= date ? plan.spot : null;
 }
 
 async function suggestedFor(date: string): Promise<string[]> {
@@ -322,7 +348,7 @@ async function handleButton(deps: BuddyDeps, action: ButtonAction, message: Tele
   }
 
   const after = await morningReport(action.date);
-  await setMorningPlace(action.date, after.place);
+  await setMorningPlace(action.date, after.place, before.place);
 
   // The message that carried the buttons shows the report as it now stands,
   // so the chat holds one message per morning instead of a reply per tap.
@@ -486,6 +512,7 @@ function buddyTools(run: MessageRun, client: Anthropic): LoopTool[] {
           source: "telegram",
         });
         if (!run.logged.includes(d)) run.logged.push(d);
+        await setMorningPlace(d, (await morningReport(d)).place, before.place);
         const photoTime = photo_time ? await setMorningPhotoTime(run, d, photo_time) : undefined;
         return { logged: await morningReport(d), ...(photoTime && { photoTime }) };
       },
@@ -672,6 +699,49 @@ async function isLaterAlbumPhoto(update: TelegramUpdate): Promise<boolean> {
   return n > 0;
 }
 
+/**
+ * Logs a photo captioned with just a rating, or a place and a rating. False
+ * leaves the message to Claude: other words, a Reply about something other
+ * than that morning, a morning too old to report, or no place to assume.
+ */
+async function logQuickReport(deps: BuddyDeps, run: MessageRun, message: TelegramMessage, spotList: Spot[]): Promise<boolean> {
+  const { photo, today } = run;
+  if (!photo || photo.date > today || photo.date < addDays(today, -REPORT_WINDOW_DAYS)) return false;
+  const names = spotList.map((s) => s.name);
+  const quick = parseQuickReport(message.caption ?? "", names);
+  if (!quick) return false;
+
+  const day = formatShortDate(photo.date);
+  const replyTo = message.reply_to_message;
+  // The bot's messages about a morning open with its day ("Fri 30: ...").
+  if (replyTo && !replyTo.text?.startsWith(`${day}:`)) return false;
+
+  const before = await morningReport(photo.date);
+  const known = quick.place ?? before.place;
+  const place = known ?? (await recommendedFor(photo.date));
+  if (!place || (place !== STAY_IN && !names.includes(place))) return false;
+
+  await logWalk({
+    date: photo.date,
+    stayedIn: place === STAY_IN,
+    spot: place === STAY_IN ? undefined : place,
+    rating: quick.rating,
+    note: before.note ?? undefined,
+    source: "telegram",
+  });
+  await setMorningPlace(photo.date, place, before.place);
+
+  // An assumed place says so, in the chat and so in what Claude reads if it's corrected.
+  const assumed = known ? "" : " I went with the recommended spot; if you were elsewhere, tell me where.";
+  const heading = `${day}: got it, a ${photo.tag.observed_category.toLowerCase()} sky.${assumed}`;
+  await deps.api.call("sendMessage", {
+    chat_id: deps.chatId,
+    text: withStatus(heading, reportStatus(await morningReport(photo.date))),
+    reply_parameters: { message_id: message.message_id },
+  });
+  return true;
+}
+
 async function handleMessage(deps: BuddyDeps, update: TelegramUpdate, message: TelegramMessage, usage: Usage): Promise<void> {
   const sentAt = new Date(message.date * 1000);
   const today = todayDayKey(env.timezone);
@@ -689,12 +759,15 @@ async function handleMessage(deps: BuddyDeps, update: TelegramUpdate, message: T
   const run: MessageRun = { defaultDate: photo?.date ?? localDayKey(sentAt, env.timezone), today, photo, logged: [] };
   const words = (message.text ?? message.caption ?? "").trim();
 
+  if (await logQuickReport(deps, run, message, spotList)) return;
+
   // A photo with no words needs no judgement: file it, then ask for what's
   // missing. The rest of an album files quietly under the first photo's ask.
   if (!words) {
-    if (!photo || (await isLaterAlbumPhoto(update))) return;
+    if (!photo) return;
     const report = await morningReport(photo.date);
     await setPhotoPlace(photo.id, report.place);
+    if (await isLaterAlbumPhoto(update)) return;
     const heading = `${formatShortDate(photo.date)}: got it, a ${photo.tag.observed_category.toLowerCase()} sky.`;
     if (isComplete(report)) await deps.api.call("sendMessage", { chat_id: deps.chatId, text: withStatus(heading, reportStatus(report)) });
     else await askForMissing(deps, report, heading);
@@ -733,11 +806,15 @@ async function setPhotoPlace(photoId: string, place: string | null): Promise<voi
   if (meta && !meta.place) await source.setMetadata(photoId, { place });
 }
 
-/** The same for every photo of a morning, once a tap says where it was. */
-async function setMorningPlace(date: string, place: string | null): Promise<void> {
+/**
+ * The same for every photo of a morning once its place is logged. When that
+ * corrects `previous`, photos labelled with it follow; any other label stays.
+ */
+async function setMorningPlace(date: string, place: string | null, previous: string | null): Promise<void> {
   if (!place) return;
-  for (const photo of await getPhotoSource().listPhotos({ start: date, end: date })) {
-    if (!photo.place) await setPhotoPlace(photo.id, place);
+  const source = getPhotoSource();
+  for (const photo of await source.listPhotos({ start: date, end: date })) {
+    if (!photo.place || photo.place === previous) await source.setMetadata(photo.id, { place });
   }
 }
 
@@ -933,7 +1010,7 @@ async function sendSchedule(deps: BuddyDeps, date: string): Promise<void> {
 
 const HELP = [
   "I keep your sunrise log. Each evening I send a plan for the next morning.",
-  "Each morning, send a photo (from the window counts) with a few words: where you were and how it was, 1 to 5. I'll ask for anything missing. Late is fine: send the photo as a file to keep its date, or say which morning it was.",
+  "Each morning, send a photo (from the window counts). Caption it with just a number, 1 to 5, and I'll log the recommended spot. Went elsewhere? Put the place first (\"Crissy Field, 4\"). A few words work too, and I'll ask for anything missing. Late is fine: send the photo as a file to keep its date, or say which morning it was.",
   "Tell me your schedule (\"back by 7:50 on school days\", \"no school Friday\") and how long spots take (\"Crissy Field: 10 min drive, 15 min walk\"), and the plan only suggests what fits.",
   "/plan plans the next morning now. /spots and /schedule show what I have on file. /week sends what I've learned this week.",
 ].join("\n\n");

@@ -48,7 +48,8 @@ tomorrow's forecast so you can plan your walk accordingly.
   sky it actually showed, the forecast is checked against it, and an evening
   plan suggests where to walk tomorrow from what has worked before.
 - **Telegram walk buddy.** The evening plan arrives as a message, and the
-  morning's photo, place and rating are reported back the same way.
+  morning's photo, place and rating are reported back the same way: caption
+  the photo `4` for the recommended spot, or `Crissy Field, 4` for another.
 - **Sunwalks in Claude.** An MCP server lets Claude Desktop and Claude Code
   plan a walk, log a morning or search the archive (see
   [docs/mcp.md](docs/mcp.md)).
@@ -376,7 +377,8 @@ of it has shipped; a remote MCP server and native Android are what's left.
 - **Telegram walk buddy** (*done*): the evening plan arrives as a message,
   suggesting only spots you can get back from in time (school days,
   weekends and holidays each have their own deadline). Each morning a photo
-  (from the window counts), the place and a 1–5 rating make the report; the
+  (from the window counts), the place and a 1–5 rating make the report; a
+  caption with only the rating means the recommended spot. The
   bot asks with buttons for anything missing, files late photos on the
   right morning, and a weekly message says what it has learned.
 - **Sunwalks in Claude** (MCP, *done* for Claude Desktop and Claude Code):

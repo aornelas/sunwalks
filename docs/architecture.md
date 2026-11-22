@@ -257,7 +257,8 @@ without a laptop or a Claude Code session.
                      │ (answers 200 at once; the work runs in after())
                      ▼
      photo / file ──▶ getFile ──▶ EXIF date? ──▶ sharp derivatives ──▶ Blob + Files API ──▶ tagPhoto
-     words ──▶ Claude: log_walk, add_spot, set_spot_timing, schedule rules, memory ──▶ reply
+     caption "4" or "<spot>, 4" ──▶ logWalk (no place: the recommended spot) ──▶ reply
+     other words ──▶ Claude: log_walk, add_spot, set_spot_timing, schedule rules, memory ──▶ reply
      anything missing ──▶ buttons: place (last night's picks first, Home last), then 1–5
      button tap ──▶ logWalk ──▶ editMessageText (the report as it now stands)
                      │
@@ -276,7 +277,17 @@ better, 1 the wrong call.
 - **The evening plan** (`/api/cron/evening-plan`, 03:15 UTC) is text only:
   a suggestion, not a question. Nothing is logged until the morning
   happens.
-- **A photo** is filed, tagged and acknowledged. With words, Claude
+- **The short caption.** A photo captioned with only a rating (`4`) is
+  logged at the place already reported for that morning or, with none, at
+  the recommended spot, and the reply says when it assumed. A place and a
+  rating (`Crissy Field, 4`, or `Home, 4`) is logged there. Neither needs
+  Claude beyond the photo's tag. The plan is the latest one made for that
+  morning by the end of that day, so a `/plan` before sunrise replaces the
+  evening's. With no plan, with a Reply to anything but that morning's
+  message, or with any other words, the caption goes to Claude. A number
+  sent without a photo, or a photo without a caption, never assumes a place.
+  Correcting the place moves the photos labelled with the old one.
+- **A photo** is filed, tagged and acknowledged. With other words, Claude
   (`walk-buddy.ts`, prompt in `prompts/walk-buddy/v4.md`) logs what they
   say; without, the code just asks. Either way the code then asks with
   buttons for whatever is still missing: the place (last night's

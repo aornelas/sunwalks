@@ -17,13 +17,13 @@ import { loadMornings, type MorningRecord } from "./mornings";
 import { computeSpotScores, isRecommendable, rankSpots, STAY_IN } from "./place-scores";
 import { jsonSchemaFor } from "./json-schema";
 import { getPlanningResponse } from "./planning";
-import { HOME_TIMING, reachFor, type DayRule, type Reach } from "./reach";
+import { HOME_TIMING, onFoot, reachFor, type DayRule, type Reach } from "./reach";
 import { morningSchedule } from "./schedule";
 import { listSpots } from "./spots";
 import { runToolLoop, finalText, type LoopEvent, type LoopTool, type LoopTrace } from "./tool-loop";
 import { buildReason, CATEGORY_ORDER, type VerdictWord } from "./verdict";
 
-export const RECOMMEND_PROMPT_VERSION = "recommend-walk/v2";
+export const RECOMMEND_PROMPT_VERSION = "recommend-walk/v3";
 
 export function recommendModel(): string {
   return process.env.RECOMMEND_MODEL || "claude-opus-5-5";
@@ -34,8 +34,12 @@ export const RecommendationSchema = z.object({
   confidence: z.number().min(0).max(1),
   confidence_note: z.string().min(1),
   spot: z.string().min(1),
+  /** Walk the whole way to the pick rather than drive; only for a spot with an on-foot option. */
+  on_foot: z.boolean(),
   reason: z.string().min(1),
   alternatives: z.array(z.object({ spot: z.string().min(1), reason: z.string().min(1) })).max(2),
+  /** Short fragments for the Telegram plan's bullets: the evidence behind the pick. Asked for up to three; more are trimmed when shown, not refused, since structured outputs can't cap an array. */
+  insights: z.array(z.string().min(1)).min(1),
   message: z.string().min(1),
 });
 
@@ -60,6 +64,8 @@ interface EngineData {
   /** The planned morning's schedule, and whether each spot (Home included) fits it. */
   rule: DayRule;
   reach: Map<string, Reach>;
+  /** The same, walking the whole way, for spots that can be walked to as well as driven to. */
+  walkReach: Map<string, { minutes: number; reach: Reach }>;
 }
 
 async function loadEngineData(date: string): Promise<EngineData> {
@@ -72,6 +78,12 @@ async function loadEngineData(date: string): Promise<EngineData> {
       reachFor(sunrise, rule, backBy, timing, env.timezone),
     ]),
   );
+  const walkReach = new Map(
+    spotList.flatMap((s) => {
+      const walking = onFoot(s);
+      return walking ? [[s.name, { minutes: walking.minutesHome!, reach: reachFor(sunrise, rule, backBy, walking, env.timezone) }] as const] : [];
+    }),
+  );
   return {
     mornings,
     target: all.find((m) => m.date === date),
@@ -80,11 +92,17 @@ async function loadEngineData(date: string): Promise<EngineData> {
     spotNotes: new Map(spotList.map((s) => [s.name, s.notes])),
     rule,
     reach,
+    walkReach,
   };
 }
 
 function round(n: number, places = 2): number {
   return Math.round(n * 10 ** places) / 10 ** places;
+}
+
+function onFootFor(data: EngineData, spot: string) {
+  const w = data.walkReach.get(spot);
+  return w ? { minutes: w.minutes, reach: w.reach.reason, status: w.reach.status } : null;
 }
 
 function buildTools(data: EngineData): LoopTool[] {
@@ -164,7 +182,7 @@ function buildTools(data: EngineData): LoopTool[] {
       definition: {
         name: "spots_for",
         description:
-          "The owner's spots (and Home, for staying in) ranked for a forecast category, split by whether each fits the planned morning's schedule. `expected` (0 to 1) blends how each spot has gone on each kind of sky (mostly the owner's ratings) with how likely each sky is given this forecast; spots with few walks lean on a default for their kind (high places for colour, forest for fog, a short walk for clear skies, home for rain). `reach` says why a spot does or doesn't fit: sunrise, plus the time they stay, plus any walk there, plus the trip home, against the time they must be back.",
+          "The owner's spots (and Home, for staying in) ranked for a forecast category, split by whether each fits the planned morning's schedule. `expected` (0 to 1) blends how each spot has gone on each kind of sky (mostly the owner's ratings) with how likely each sky is given this forecast; spots with few walks lean on a default for their kind (high places for colour, forest for fog, a short walk for clear skies, home for rain). `reach` says why a spot does or doesn't fit: sunrise, plus the time they stay, plus any walk there, plus the trip home, against the time they must be back. A spot that can be walked to as well as driven to has `onFoot`: the walk's minutes and whether walking the whole way still fits (its `reach` and `status` are the drive's).",
         strict: true,
         input_schema: categoryInput,
       },
@@ -180,6 +198,7 @@ function buildTools(data: EngineData): LoopTool[] {
           notes: data.spotNotes.get(s.spot) ?? null,
           reach: data.reach.get(s.spot)?.reason ?? null,
           status: data.reach.get(s.spot)?.status ?? "unknown",
+          onFoot: onFootFor(data, s.spot),
         }));
         const { rule } = data;
         return {
@@ -270,6 +289,10 @@ export async function recommendWalk(
     if (!known.has(pick)) throw new Error(`Recommended "${pick}", which isn't one of the owner's spots`);
     if (data.reach.get(pick)?.status === "too_far") throw new Error(`Recommended "${pick}", which is out of reach that morning`);
   }
+  // Walking only means something where there's a walk to take; where it
+  // wouldn't fit, the drive does, so the plan still goes out.
+  const walk = data.walkReach.get(recommendation.spot);
+  if (recommendation.on_foot && walk?.reach.status !== "in_reach") recommendation.on_foot = false;
 
   const row = {
     date,

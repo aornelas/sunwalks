@@ -41,11 +41,11 @@ import { env } from "./env";
 import { loadMornings, type MorningRecord } from "./mornings";
 import { getPhotoSource, normalizePlace } from "./photo-source";
 import { SPOT_KINDS, STAY_IN, type SpotKind } from "./place-scores";
-import { planningStartDate } from "./planning";
+import { getPlanningResponse, planningStartDate } from "./planning";
 import { recommendModel, recommendWalk, type Recommendation } from "./recommend";
-import { addRule, listRules, morningSchedule, removeRule, type ScheduleRule } from "./schedule";
-import { reachFor } from "./reach";
-import { addSpot, clearSleptIn, getWalk, listSpots, logWalk, setSpotTiming, type Spot } from "./spots";
+import { addRule, listRules, morningSchedule, removeRule, sunriseOn, type ScheduleRule } from "./schedule";
+import { leaveBy, onFoot, reachFor } from "./reach";
+import { addSpot, clearSleptIn, getWalk, listSpots, logWalk, setSpotTiming, timingText, type Spot } from "./spots";
 import {
   decodeButton,
   encodeButton,
@@ -60,7 +60,7 @@ import {
 import { importTelegramPhoto, movePhoto, recentTelegramPhoto, replacePhotos, setPhotoTime, type ImportedPhoto } from "./telegram-photos";
 import { finalText, runToolLoop, type LoopTool } from "./tool-loop";
 
-export const BUDDY_PROMPT_VERSION = "walk-buddy/v4";
+export const BUDDY_PROMPT_VERSION = "walk-buddy/v5";
 
 /** What the owner says (or Claude passes as a place) for a missed sunrise. */
 export const SLEPT_IN = "Slept in";
@@ -170,14 +170,77 @@ function addUsage(total: Usage, more: Partial<Usage>): void {
 
 // ─── The evening plan ────────────────────────────────────────────────────
 
-export function planMessage(date: string, rec: Recommendation): string {
-  return `${formatShortDate(date)}: ${rec.message}`;
+/** What the plan shows besides Claude's pick: the morning's facts, worked out in code. */
+export interface PlanDetails {
+  sunrise: Date;
+  /** The forecast's own reason line, when the forecast could be read. */
+  forecastReason: string | null;
+  /** From the door to the pick's viewpoint, every leg; null when it isn't set. Ignored for Home. */
+  minutesThere: number | null;
+  /** How they're going, for a spot that can be walked to or driven to; null when there's one way. */
+  mode: "foot" | "car" | null;
+}
+
+function firstSentence(text: string): string {
+  return text.split(/\.(?:\s|$)/)[0].trim();
+}
+
+function lowerFirst(text: string): string {
+  return text.charAt(0).toLowerCase() + text.slice(1);
+}
+
+/**
+ * The evening plan as a few bullets: where to go, the forecast and how far
+ * to trust it, when to leave, and the evidence. A suggestion, not a question.
+ */
+export function planMessage(date: string, rec: Recommendation, details: PlanDetails, timeZone: string = env.timezone): string {
+  const sunrise = formatTime(details.sunrise, timeZone);
+  const alternatives = rec.alternatives.map((a) => a.spot);
+  const sky = details.forecastReason ? lowerFirst(firstSentence(details.forecastReason)) : null;
+  // "7 of 9 Foggy forecasts held" → "held 7 of 9"; anything else as it is.
+  const odds = lowerFirst(rec.confidence_note.replace(/^(\d+) of (\d+) \w+ forecasts held/, "held $1 of $2"));
+  let leave: string;
+  if (rec.spot === STAY_IN) leave = `Sunrise ${sunrise}, from the window`;
+  else if (details.minutesThere == null) leave = `Leave: travel time to ${rec.spot} isn't set. Sunrise ${sunrise}`;
+  else {
+    const at = formatTime(leaveBy(details.sunrise, details.minutesThere), timeZone);
+    const how = details.mode === "foot" ? " on foot" : details.mode === "car" ? " by car" : "";
+    leave = `Leave ${at}${how} for sunrise at ${sunrise} (${details.minutesThere} min there)`;
+  }
+  return [
+    formatShortDate(date),
+    `• Go: ${rec.spot}${alternatives.length ? ` (alt: ${alternatives.join(", ")})` : ""}`,
+    `• Forecast: ${rec.category}${sky ? `, ${sky}` : ""}; ${odds}`,
+    `• ${leave}`,
+    ...rec.insights.slice(0, 3).map((i) => `• ${i.replace(/\.$/, "")}`),
+  ].join("\n");
+}
+
+/** The forecast's reason line for a morning, or null when it can't be read. */
+async function forecastReasonFor(date: string): Promise<string | null> {
+  try {
+    return (await getPlanningResponse(date)).days.find((d) => d.date === date)?.reason ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** Plans `date` (the next morning by default) and sends it. */
 export async function sendEveningPlan(deps: BuddyDeps, date: string = planningStartDate()): Promise<Usage> {
-  const { recommendation, usage } = await recommendWalk(deps.client, date);
-  await deps.api.call("sendMessage", { chat_id: deps.chatId, text: planMessage(date, recommendation) });
+  const [{ recommendation, usage }, spotList, forecastReason] = await Promise.all([
+    recommendWalk(deps.client, date),
+    listSpots(),
+    forecastReasonFor(date),
+  ]);
+  const spot = spotList.find((s) => s.name === recommendation.spot);
+  const walking = recommendation.on_foot && spot?.walkMinutes != null;
+  const text = planMessage(date, recommendation, {
+    sunrise: sunriseOn(date),
+    forecastReason,
+    minutesThere: (walking ? spot?.walkMinutes : spot?.minutesHome) ?? null,
+    mode: spot?.walkMinutes == null ? null : walking ? "foot" : "car",
+  });
+  await deps.api.call("sendMessage", { chat_id: deps.chatId, text });
   return usage;
 }
 
@@ -521,7 +584,7 @@ function buddyTools(run: MessageRun, client: Anthropic): LoopTool[] {
       definition: {
         name: "add_spot",
         description:
-          "Adds a place the owner walked to that isn't one of their spots yet, with its timing when they've said it: minutes_home is from where they watch the sunrise back to their door, every leg included; loop_minutes is a walk there after sunrise.",
+          "Adds a place the owner walked to that isn't one of their spots yet, with its timing when they've said it: minutes_home is from where they watch the sunrise back to their door the quickest way, every leg included; walk_minutes is walking the whole way from home, for a spot they can walk to as well as drive to; loop_minutes is a walk there after sunrise.",
         strict: true,
         input_schema: {
           type: "object",
@@ -529,40 +592,59 @@ function buddyTools(run: MessageRun, client: Anthropic): LoopTool[] {
             name: { type: "string", description: "The name the owner uses for it." },
             kind: { type: "string", enum: SPOT_KINDS, description: "vantage: somewhere high; forest; short_walk: near home; waterfront; travel: a one-off morning away from home, never recommended and left out of what the planner learns; geocache: a sunrise on the way to geocaching, never recommended." },
             minutes_home: nullableInt,
+            walk_minutes: nullableInt,
             loop_minutes: nullableInt,
           },
-          required: ["name", "kind", "minutes_home", "loop_minutes"],
+          required: ["name", "kind", "minutes_home", "walk_minutes", "loop_minutes"],
           additionalProperties: false,
         },
       },
       async run(input) {
-        const { name, kind, minutes_home, loop_minutes } = input as { name: string; kind: SpotKind; minutes_home: number | null; loop_minutes: number | null };
+        const { name, kind, minutes_home, walk_minutes, loop_minutes } = input as {
+          name: string;
+          kind: SpotKind;
+          minutes_home: number | null;
+          walk_minutes: number | null;
+          loop_minutes: number | null;
+        };
         let spot = await addSpot(name, kind);
-        if (minutes_home != null) spot = await setSpotTiming(spot.name, { minutesHome: minutes_home, loopMinutes: loop_minutes ?? 0 });
-        return { spot: spot.name, kind: spot.kind, minutesHome: spot.minutesHome, loopMinutes: spot.loopMinutes };
+        if (minutes_home != null) {
+          spot = await setSpotTiming(spot.name, { minutesHome: minutes_home, loopMinutes: loop_minutes ?? 0, walkMinutes: walk_minutes });
+        }
+        return { spot: spot.name, kind: spot.kind, timing: timingText(spot) };
       },
     },
     {
       definition: {
         name: "set_spot_timing",
         description:
-          "Records how long a spot takes, so the planner knows whether it fits a morning: minutes_home from where they watch the sunrise back to their door (walking back to the car plus the drive, say), and loop_minutes for a walk there after sunrise (null keeps what's set).",
+          "Records how long a spot takes, so the planner knows whether it fits a morning and when to leave: minutes_home from where they watch the sunrise back to their door the quickest way (walking back to the car plus the drive, say); walk_minutes for walking the whole way from home, when the spot can be walked to as well as driven to (null keeps what's set, 0 removes it); and loop_minutes for a walk there after sunrise (null keeps what's set).",
         strict: true,
         input_schema: {
           type: "object",
           properties: {
             spot: { type: "string" },
             minutes_home: { type: "integer" },
+            walk_minutes: nullableInt,
             loop_minutes: nullableInt,
           },
-          required: ["spot", "minutes_home", "loop_minutes"],
+          required: ["spot", "minutes_home", "walk_minutes", "loop_minutes"],
           additionalProperties: false,
         },
       },
       async run(input) {
-        const { spot, minutes_home, loop_minutes } = input as { spot: string; minutes_home: number; loop_minutes: number | null };
-        const row = await setSpotTiming(spot, { minutesHome: minutes_home, loopMinutes: loop_minutes ?? undefined });
-        return { spot: row.name, minutesHome: row.minutesHome, loopMinutes: row.loopMinutes };
+        const { spot, minutes_home, walk_minutes, loop_minutes } = input as {
+          spot: string;
+          minutes_home: number;
+          walk_minutes: number | null;
+          loop_minutes: number | null;
+        };
+        const row = await setSpotTiming(spot, {
+          minutesHome: minutes_home,
+          loopMinutes: loop_minutes ?? undefined,
+          walkMinutes: walk_minutes ?? undefined,
+        });
+        return { spot: row.name, timing: timingText(row) };
       },
     },
     {
@@ -655,7 +737,7 @@ async function messageContext(run: MessageRun, spotList: Spot[], message: Telegr
     recentChat(sentAt),
   ]);
   const spots = spotList
-    .map((s) => `- ${s.name} (${s.kind}${s.minutesHome != null ? `; ${s.minutesHome} min home${s.loopMinutes ? `, ${s.loopMinutes} min walk there` : ""}` : "; timing not set"})`)
+    .map((s) => `- ${s.name} (${s.kind}; ${timingText(s)})`)
     .join("\n");
   const lines = [
     `Today is ${run.today}. This message is about the morning of ${run.defaultDate} unless the owner's words name another.`,
@@ -964,13 +1046,14 @@ function morningHeading(date: string, plan: MorningPlan): string {
 export function spotsText(date: string, spotList: Spot[], plan: MorningPlan): string {
   if (spotList.length === 0) return `No spots yet. Tell me where you watch the sunrise and how long it takes to get home.`;
   const lines = spotList.map((s) => {
-    const timing =
-      s.minutesHome == null ? "timing not set" : `${s.minutesHome} min home${s.loopMinutes ? `, ${s.loopMinutes} min walk there` : ""}`;
+    const timing = timingText(s);
     // With no time to be back everything fits, and the heading already says so.
     if (!plan.backBy) return `${s.name}: ${timing}.`;
     const reach = reachFor(plan.sunrise, plan.rule, plan.backBy, s, env.timezone);
     const mark = reach.status === "in_reach" ? "✓" : reach.status === "too_far" ? "✗" : "?";
-    return `${mark} ${s.name}: ${timing}. ${reach.reason[0].toUpperCase()}${reach.reason.slice(1)}.`;
+    const walking = onFoot(s);
+    const walk = walking ? ` On foot, ${reachFor(plan.sunrise, plan.rule, plan.backBy, walking, env.timezone).reason}.` : "";
+    return `${mark} ${s.name}: ${timing}. ${reach.reason[0].toUpperCase()}${reach.reason.slice(1)}.${walk}`;
   });
   return [morningHeading(date, plan), lines.join("\n"), CHANGE_HINT].join("\n\n");
 }

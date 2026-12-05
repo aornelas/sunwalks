@@ -26,7 +26,7 @@ import { loadMornings } from "@/lib/mornings";
 import { isRecommendable, STAY_IN } from "@/lib/place-scores";
 import { getPhotoSource } from "@/lib/photo-source";
 import { planningStartDate } from "@/lib/planning";
-import { HOME_TIMING, reachFor } from "@/lib/reach";
+import { HOME_TIMING, onFoot, reachFor } from "@/lib/reach";
 import { recommendWalk, RecommendationSchema, type Recommendation } from "@/lib/recommend";
 import { morningSchedule } from "@/lib/schedule";
 import { listSpots, logWalk } from "@/lib/spots";
@@ -234,7 +234,7 @@ export function createSunwalksServer(): McpServer {
     "list_spots",
     {
       title: "List sunrise spots",
-      description: "The owner's spots with their timings (minutes home from where they watch, and any walk there after sunrise), and whether each fits a morning's schedule. Travel and geocache spots, which are never recommended, are left out.",
+      description: "The owner's spots with their timings (minutes home from where they watch, the walk for spots that can be walked to as well as driven to, and any walk there after sunrise), and whether each fits a morning's schedule. Travel and geocache spots, which are never recommended, are left out.",
       inputSchema: z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD; the next sunrise by default.") }),
       outputSchema: z.object({
         date: z.string(),
@@ -245,9 +245,11 @@ export function createSunwalksServer(): McpServer {
             name: z.string(),
             kind: z.string(),
             minutesHome: z.number().nullable(),
+            walkMinutes: z.number().nullable(),
             loopMinutes: z.number(),
             fits: z.enum(["in_reach", "too_far", "unknown"]),
             reason: z.string(),
+            onFoot: z.object({ fits: z.enum(["in_reach", "too_far", "unknown"]), reason: z.string() }).nullable(),
           }),
         ),
       }),
@@ -261,7 +263,18 @@ export function createSunwalksServer(): McpServer {
         { name: STAY_IN, kind: "home", timing: HOME_TIMING },
       ].map(({ name, kind, timing }) => {
         const r = reachFor(sunrise, rule, backBy, timing, env.timezone);
-        return { name, kind, minutesHome: timing.minutesHome, loopMinutes: timing.loopMinutes, fits: r.status, reason: r.reason };
+        const walking = onFoot(timing);
+        const w = walking && reachFor(sunrise, rule, backBy, walking, env.timezone);
+        return {
+          name,
+          kind,
+          minutesHome: timing.minutesHome,
+          walkMinutes: timing.walkMinutes ?? null,
+          loopMinutes: timing.loopMinutes,
+          fits: r.status,
+          reason: r.reason,
+          onFoot: w ? { fits: w.status, reason: w.reason } : null,
+        };
       });
       const result = {
         date: day,

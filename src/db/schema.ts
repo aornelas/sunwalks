@@ -206,6 +206,12 @@ export const spots = pgTable("spots", {
   lon: real("lon"),
   /** From where the sunrise is watched back to the front door, every leg included. Null until the owner says. */
   minutesHome: integer("minutes_home"),
+  /**
+   * Walking the whole way, door to viewpoint, for a spot that can be walked
+   * to as well as driven to; minutesHome is then the drive (every leg).
+   * Null when there's one way to go.
+   */
+  walkMinutes: integer("walk_minutes"),
   /** A walk taken there after sunrise, before heading home. */
   loopMinutes: integer("loop_minutes").notNull().default(0),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

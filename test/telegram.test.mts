@@ -57,7 +57,7 @@ test("buttons round-trip and reject anything malformed", () => {
 });
 
 function spot(id: number, name: string): Spot {
-  return { id, name, kind: "vantage", notes: null, lat: null, lon: null, minutesHome: null, loopMinutes: 0, createdAt: new Date(0) };
+  return { id, name, kind: "vantage", notes: null, lat: null, lon: null, minutesHome: null, walkMinutes: null, loopMinutes: 0, createdAt: new Date(0) };
 }
 
 const rec: Recommendation = {
@@ -65,13 +65,60 @@ const rec: Recommendation = {
   confidence: 0.8,
   confidence_note: "7 of 9 Foggy forecasts held",
   spot: "Glen Canyon",
+  on_foot: false,
   reason: "Fog suits the forest.",
   alternatives: [{ spot: "Twin Peaks", reason: "Might be above it." }],
+  insights: ["Fog suits the forest.", "Rated it 5 the last two Foggy mornings"],
   message: "Foggy tomorrow, marine layer at 900 ft. Glen Canyon.",
 };
 
-test("the evening plan is just text: a suggestion, not a question", () => {
-  assert.equal(planMessage("2026-10-30", rec), "Fri 30: Foggy tomorrow, marine layer at 900 ft. Glen Canyon.");
+// 7:24:40 am in San Francisco.
+const sunrise = new Date("2026-10-30T14:24:40Z");
+const LA = "America/Los_Angeles";
+
+test("the evening plan is bullets: the pick, the forecast, when to leave, then the evidence", () => {
+  const text = planMessage(
+    "2026-10-30",
+    rec,
+    { sunrise, forecastReason: "Marine layer to 900 ft. Above it if you go high, grey if you don't.", minutesThere: 20, mode: null },
+    LA,
+  );
+  assert.equal(
+    text,
+    [
+      "Fri 30",
+      "• Go: Glen Canyon (alt: Twin Peaks)",
+      "• Forecast: Foggy, marine layer to 900 ft; held 7 of 9",
+      // 7:24:40 less 20 minutes there and 3 to spare is 7:01:40, rounded down.
+      "• Leave 7:01 AM for sunrise at 7:24 AM (20 min there)",
+      "• Fog suits the forest",
+      "• Rated it 5 the last two Foggy mornings",
+    ].join("\n"),
+  );
+});
+
+test("the plan says so when the pick's travel time isn't set, or when it's Home", () => {
+  const unset = planMessage("2026-10-30", rec, { sunrise, forecastReason: null, minutesThere: null, mode: null }, LA);
+  assert.match(unset, /• Leave: travel time to Glen Canyon isn't set\. Sunrise 7:24 AM/);
+  assert.match(unset, /• Forecast: Foggy; held 7 of 9\n/);
+  const home = planMessage(
+    "2026-10-30",
+    { ...rec, spot: STAY_IN, alternatives: [], confidence_note: "No Wet forecasts checked against a photo yet" },
+    { sunrise, forecastReason: null, minutesThere: 20, mode: null },
+    LA,
+  );
+  assert.match(home, /• Go: Home\n/);
+  assert.match(home, /; no Wet forecasts checked against a photo yet\n/);
+  assert.match(home, /• Sunrise 7:24 AM, from the window/);
+  assert.doesNotMatch(home, /Leave/);
+});
+
+test("for a spot that can be walked to or driven to, the plan says which, and leaves by that trip", () => {
+  const walk = planMessage("2026-10-30", { ...rec, on_foot: true }, { sunrise, forecastReason: null, minutesThere: 30, mode: "foot" }, LA);
+  // 7:24:40 less 30 and 3 is 6:51:40.
+  assert.match(walk, /• Leave 6:51 AM on foot for sunrise at 7:24 AM \(30 min there\)/);
+  const drive = planMessage("2026-10-30", rec, { sunrise, forecastReason: null, minutesThere: 14, mode: "car" }, LA);
+  assert.match(drive, /• Leave 7:07 AM by car for sunrise at 7:24 AM \(14 min there\)/);
 });
 
 test("the place buttons put last night's suggestions first and Home last, two to a row", () => {
@@ -227,16 +274,21 @@ test("/spots shows each timing and whether it fits the next morning", () => {
     { ...spot(1, "Treasure Island"), minutesHome: 5 },
     { ...spot(2, "Crissy Field"), minutesHome: 10, loopMinutes: 15 },
     spot(3, "Telegraph Hill"),
+    { ...spot(4, "Glen Canyon"), minutesHome: 5, walkMinutes: 15 },
   ];
   const text = spotsText("2026-10-30", spots, friday);
   assert.match(text, /^Fri 30: sunrise 7:33 AM, school day, back by 7:50 AM, 5 min out\./);
   assert.match(text, /✓ Treasure Island: 5 min home\. Home by 7:43 AM, 7 min before 7:50 AM\./);
   assert.match(text, /✗ Crissy Field: 10 min home, 15 min walk there\. Home at 8:03 AM, 13 min after 7:50 AM\./);
   assert.match(text, /\? Telegraph Hill: timing not set\./);
+  assert.match(
+    text,
+    /✓ Glen Canyon: 5 min home by car or 15 on foot\. Home by 7:43 AM, 7 min before 7:50 AM\. On foot, home at 7:53 AM, 3 min after 7:50 AM\./,
+  );
   assert.match(text, /tell me in words/);
 
   const saturday = { ...friday, rule: { label: "weekend", backBy: null, stayMinutes: 20 }, backBy: null };
-  assert.match(spotsText("2026-10-31", spots, saturday), /\n\nTreasure Island: 5 min home\.\nCrissy Field: 10 min home, 15 min walk there\.\nTelegraph Hill: timing not set\.\n\n/);
+  assert.match(spotsText("2026-10-31", spots, saturday), /\n\nTreasure Island: 5 min home\.\nCrissy Field: 10 min home, 15 min walk there\.\nTelegraph Hill: timing not set\.\nGlen Canyon: 5 min home by car or 15 on foot\.\n\n/);
 });
 
 test("/schedule lists weekly rules, then exceptions by date", () => {

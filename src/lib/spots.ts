@@ -34,20 +34,34 @@ export async function addSpot(name: string, kind: SpotKind, notes?: string): Pro
  * How long it takes to get home from where the sunrise is watched (every
  * leg: walking back to the car and the drive), and any walk taken there
  * after sunrise. Together they decide whether the spot is in reach on a
- * morning with somewhere to be (see reach.ts).
+ * morning with somewhere to be (see reach.ts). A spot that can also be
+ * walked to the whole way keeps that time too (walkMinutes): then
+ * minutesHome is the drive. walkMinutes left out keeps what's set; null or
+ * 0 removes it.
  */
-export async function setSpotTiming(name: string, timing: { minutesHome: number; loopMinutes?: number }): Promise<Spot> {
+export async function setSpotTiming(
+  name: string,
+  timing: { minutesHome: number; loopMinutes?: number; walkMinutes?: number | null },
+): Promise<Spot> {
   const spot = await findSpot(name);
   if (!spot) throw new Error(`Unknown spot "${name}". Add it first.`);
-  for (const n of [timing.minutesHome, timing.loopMinutes ?? 0]) {
+  for (const n of [timing.minutesHome, timing.loopMinutes ?? 0, timing.walkMinutes ?? 0]) {
     if (!Number.isInteger(n) || n < 0 || n > 240) throw new Error("Minutes are whole numbers from 0 to 240");
   }
+  const walkMinutes = timing.walkMinutes === undefined ? spot.walkMinutes : timing.walkMinutes || null;
   const [row] = await db
     .update(spots)
-    .set({ minutesHome: timing.minutesHome, loopMinutes: timing.loopMinutes ?? spot.loopMinutes })
+    .set({ minutesHome: timing.minutesHome, loopMinutes: timing.loopMinutes ?? spot.loopMinutes, walkMinutes })
     .where(eq(spots.id, spot.id))
     .returning();
   return row;
+}
+
+/** "14 min home by car or 30 on foot, 15 min walk there", or that it isn't set. */
+export function timingText(s: Pick<Spot, "minutesHome" | "walkMinutes" | "loopMinutes">): string {
+  if (s.minutesHome == null) return "timing not set";
+  const home = s.walkMinutes != null ? `${s.minutesHome} min home by car or ${s.walkMinutes} on foot` : `${s.minutesHome} min home`;
+  return `${home}${s.loopMinutes ? `, ${s.loopMinutes} min walk there` : ""}`;
 }
 
 export interface WalkEntry {

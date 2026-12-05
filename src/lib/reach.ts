@@ -13,8 +13,11 @@ export interface DayRule {
 }
 
 export interface SpotTiming {
+  /** The quickest way home: the drive, every leg, when the spot can also be walked to. */
   minutesHome: number | null;
   loopMinutes: number;
+  /** Walking the whole way, for a spot that can be walked to as well as driven to. */
+  walkMinutes?: number | null;
 }
 
 export type ReachStatus = "in_reach" | "too_far" | "unknown";
@@ -29,6 +32,11 @@ export interface Reach {
 }
 
 const MINUTE = 60_000;
+
+/** The spot's timing when walked to the whole way, or null when it can't be. */
+export function onFoot(spot: SpotTiming): SpotTiming | null {
+  return spot.walkMinutes == null ? null : { minutesHome: spot.walkMinutes, loopMinutes: spot.loopMinutes };
+}
 
 /** Home (staying in) is always in reach. */
 export const HOME_TIMING: SpotTiming = { minutesHome: 0, loopMinutes: 0 };
@@ -57,4 +65,17 @@ export function reachFor(
   return spare >= 0
     ? { status: "in_reach", homeAt, spareMinutes: spare, reason: `home by ${home}, ${spare} min before ${due}` }
     : { status: "too_far", homeAt, spareMinutes: spare, reason: `home at ${home}, ${-spare} min after ${due}` };
+}
+
+/** Minutes of slack in the time to leave, so the owner is in place before the sun is up. */
+export const LEAVE_BUFFER_MINUTES = 3;
+
+/**
+ * When to walk out the door to be at a spot for sunrise. The trip there is
+ * taken to match the trip home (minutesHome: every leg, the drive and the
+ * walk from the car), plus the buffer. Rounded down to the minute, so it
+ * never reads later than it is.
+ */
+export function leaveBy(sunrise: Date, minutesThere: number, buffer: number = LEAVE_BUFFER_MINUTES): Date {
+  return new Date(Math.floor((sunrise.getTime() - (minutesThere + buffer) * MINUTE) / MINUTE) * MINUTE);
 }

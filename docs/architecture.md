@@ -214,7 +214,7 @@ scores, and the filed preferences. It makes no API calls.
 
 ### What Claude does
 
-- **Planning** (`recommend.ts`, prompt in `prompts/recommend-walk/v2.md`):
+- **Planning** (`recommend.ts`, prompt in `prompts/recommend-walk/v3.md`):
   Claude reads the owner's preferences through the memory tool, then calls
   the four engine tools and decides, weighing stated preferences first,
   then the ranking, then specific past mornings. The answer comes back as
@@ -288,7 +288,7 @@ better, 1 the wrong call.
   sent without a photo, or a photo without a caption, never assumes a place.
   Correcting the place moves the photos labelled with the old one.
 - **A photo** is filed, tagged and acknowledged. With other words, Claude
-  (`walk-buddy.ts`, prompt in `prompts/walk-buddy/v4.md`) logs what they
+  (`walk-buddy.ts`, prompt in `prompts/walk-buddy/v5.md`) logs what they
   say; without, the code just asks. Either way the code then asks with
   buttons for whatever is still missing: the place (last night's
   suggestions first, then the other spots, then Home), then the rating.
@@ -327,7 +327,11 @@ better, 1 the wrong call.
   minute drive and a 15 minute walk", "no school on Nov 11", "summer break
   June 12 to August 20". Claude records them with `set_spot_timing`,
   `add_spot` and the schedule tools, and the evening plan only suggests
-  spots in reach. `/spots` and `/schedule` show what's on file straight
+  spots in reach. A spot can keep a walking time beside the drive ("Glen
+  Canyon: 30 minute walk, or 4 minute drive and a 10 minute walk"); the
+  planner then picks walking or driving for the morning, walking only when it
+  still fits. The plan's time to leave is sunrise less the trip there (taken
+  to match the trip home) and 3 minutes. `/spots` and `/schedule` show what's on file straight
   from the database, with no Claude call: each spot's timing and whether
   it fits the next morning, and the weekly rules and dated exceptions.
 - **The weekly summary** (`/api/cron/weekly-summary`, Sundays) counts the

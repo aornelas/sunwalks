@@ -5,6 +5,7 @@
 //   npm run walk -- slept-in 2026-11-01
 //   npm run walk -- add-spot "Glen Canyon" forest
 //   npm run walk -- timing "Crissy Field" 10 --loop 15     10 min home from where you watch, a 15 min walk there
+//   npm run walk -- timing "Glen Canyon" 14 --walk 30      14 min home by car, or 30 walking the whole way (--walk 0 removes it)
 //   npm run walk -- spots
 //   npm run walk -- schedule
 //   npm run walk -- schedule-add "school day" --days 1,2,3,4,5 --back-by 07:50 --stay 5
@@ -18,7 +19,7 @@ import { SPOT_KINDS, STAY_IN, type SpotKind } from "../src/lib/place-scores";
 import { planningStartDate } from "../src/lib/planning";
 import { HOME_TIMING, reachFor } from "../src/lib/reach";
 import { addRule, listRules, morningSchedule, removeRule } from "../src/lib/schedule";
-import { addSpot, listSpots, logWalk, setSpotTiming } from "../src/lib/spots";
+import { addSpot, listSpots, logWalk, setSpotTiming, timingText } from "../src/lib/spots";
 
 const KINDS = SPOT_KINDS;
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -64,14 +65,17 @@ async function main() {
     }
     case "timing": {
       const [name, minutesHome] = args;
-      const spot = await setSpotTiming(name, { minutesHome: Number(minutesHome), loopMinutes: num(flag(args, "--loop")) });
-      console.log(`${spot.name}: ${spot.minutesHome} min home, ${spot.loopMinutes} min walk there.`);
+      const spot = await setSpotTiming(name, {
+        minutesHome: Number(minutesHome),
+        loopMinutes: num(flag(args, "--loop")),
+        walkMinutes: num(flag(args, "--walk")),
+      });
+      console.log(`${spot.name}: ${timingText(spot)}.`);
       break;
     }
     case "spots":
       for (const s of await listSpots()) {
-        const timing = s.minutesHome != null ? `${s.minutesHome} min home${s.loopMinutes ? `, ${s.loopMinutes} min walk` : ""}` : "timing not set";
-        console.log(`${s.name} (${s.kind}; ${timing})${s.notes ? `: ${s.notes}` : ""}`);
+        console.log(`${s.name} (${s.kind}; ${timingText(s)})${s.notes ? `: ${s.notes}` : ""}`);
       }
       break;
     case "schedule":

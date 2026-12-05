@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import sharp from "sharp";
 
 process.env.DATABASE_URL ??= "postgres://test@localhost/unused";
-const { reachFor, HOME_TIMING } = await import("../src/lib/reach");
+const { reachFor, HOME_TIMING, leaveBy, onFoot } = await import("../src/lib/reach");
 const { ruleForDate, DEFAULT_RULE } = await import("../src/lib/schedule");
 const { wallClockToInstant, zonedTimeToInstant } = await import("../src/lib/dates");
 const { takenAtFromExif, takenAtWithoutExif, photosToRemove, isHeic } = await import("../src/lib/telegram-photos");
@@ -41,6 +41,20 @@ test("a spot is in reach when sunrise, the stay, the walk and the trip home beat
 
   assert.equal(reachFor(sunrise, schoolDay, backBy, HOME_TIMING, TZ).status, "in_reach");
   assert.equal(reachFor(sunrise, schoolDay, backBy, { minutesHome: null, loopMinutes: 0 }, TZ).status, "unknown");
+});
+
+test("a spot that can be walked to is checked again on foot, and leaving is timed to the trip there", () => {
+  const sunrise = zonedTimeToInstant("2026-10-30", "07:33", TZ);
+  const backBy = zonedTimeToInstant("2026-10-30", "07:50", TZ);
+  const glen = { minutesHome: 5, loopMinutes: 0, walkMinutes: 15 };
+  assert.equal(reachFor(sunrise, schoolDay, backBy, glen, TZ).status, "in_reach");
+  const walking = onFoot(glen)!;
+  assert.deepEqual(walking, { minutesHome: 15, loopMinutes: 0 });
+  assert.equal(reachFor(sunrise, schoolDay, backBy, walking, TZ).status, "too_far"); // 7:33 + 5 + 15 = 7:53
+  assert.equal(onFoot({ minutesHome: 5, loopMinutes: 0 }), null);
+  assert.equal(onFoot(HOME_TIMING), null);
+  // 7:33 less 15 on foot and 3 to spare.
+  assert.equal(leaveBy(sunrise, 15).toISOString(), zonedTimeToInstant("2026-10-30", "07:15", TZ).toISOString());
 });
 
 test("the hour daylight saving gives back opens up farther spots on school days", () => {

@@ -106,11 +106,20 @@ async function loadMorningSightings(dates?: string[]): Promise<MorningSighting[]
   return morningSightings(owner, photoRows, placeOn);
 }
 
+/**
+ * How high a skyline can plausibly be, in degrees. A sighting outside this
+ * isn't a skyline: a photo from a trip far from home (timed against the
+ * wrong sky), or a time that's simply wrong.
+ */
+const PLAUSIBLE_HEIGHT = { min: -3, max: 15 };
+
 /** Every sighting with a place, as points on that place's skyline. */
 export async function loadSightings(): Promise<Sighting[]> {
-  return (await loadMorningSightings()).flatMap((s) =>
-    s.place ? [{ ...s, place: s.place, ...sunTop(s.at, env.ownerLat, env.ownerLon) }] : [],
-  );
+  return (await loadMorningSightings()).flatMap((s) => {
+    if (!s.place) return [];
+    const point = sunTop(s.at, env.ownerLat, env.ownerLon);
+    return point.height >= PLAUSIBLE_HEIGHT.min && point.height <= PLAUSIBLE_HEIGHT.max ? [{ ...s, place: s.place, ...point }] : [];
+  });
 }
 
 /** The visible sunrise at each place on a morning, from all the sightings on file. */

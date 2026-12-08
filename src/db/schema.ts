@@ -45,6 +45,13 @@ export const photos = pgTable(
     place: text("place"),
     /** Files API id for the full-size derivative, so tagging and re-tagging upload each photo once. */
     claudeFileId: text("claude_file_id"),
+    /**
+     * Where takenAt came from: the camera's own record (EXIF, or Google
+     * Photos), the moment a stripped Telegram photo was sent, that
+     * morning's sunrise as a stand-in, or the owner's words. Only camera
+     * and owner times are good enough to time a sunrise by (lib/sightings.ts).
+     */
+    takenAtSource: text("taken_at_source", { enum: ["camera", "sent", "sunrise", "owner"] }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("photos_date_idx").on(t.date)],
@@ -131,6 +138,8 @@ export const photoTags = pgTable(
     altText: text("alt_text").notNull(),
     suggestedPlace: text("suggested_place"),
     landmarks: jsonb("landmarks").$type<string[]>().notNull(),
+    /** Where the sun's disc is against the skyline (tag-photo/v2 on): see SUN_POSITIONS in lib/tagging.ts. Null for older tags. */
+    sun: text("sun"),
     batchId: text("batch_id"),
     inputTokens: integer("input_tokens").notNull().default(0),
     outputTokens: integer("output_tokens").notNull().default(0),
@@ -315,5 +324,19 @@ export const scheduleRules = pgTable("schedule_rules", {
   /** "07:50", owner-local. Null means no time to be back. */
   backBy: text("back_by"),
   stayMinutes: integer("stay_minutes").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * When the owner said the sun came up over the skyline, one per morning
+ * ("sun up 7:20"). Where they were is the morning's walk, so correcting the
+ * place moves the sighting with it. Photos give sightings too, from their
+ * time and tag, without a row here (see lib/sightings.ts). `kind`: exact
+ * (it cleared then), by (it was already up), after (still below then).
+ */
+export const sunSightings = pgTable("sun_sightings", {
+  date: date("date", { mode: "string" }).primaryKey(),
+  at: timestamp("at", { withTimezone: true }).notNull(),
+  kind: text("kind", { enum: ["exact", "by", "after"] }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });

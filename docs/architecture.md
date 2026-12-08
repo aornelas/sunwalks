@@ -19,7 +19,7 @@ reach the same engine.
                    │            │
                    │            ▼
                    └──▶ Messages API / Message Batches
-                         prompts/tag-photo/v1.md + JSON schema
+                         prompts/tag-photo/v2.md + JSON schema
                                 │
                                 ▼
                           photo_tags ──────────────┐
@@ -58,7 +58,7 @@ public landmarks, names only.
 ## Vision tagging
 
 `src/lib/tagging.ts` sends each photo to Claude with the prompt in
-`prompts/tag-photo/v1.md` and gets back:
+`prompts/tag-photo/v2.md` and gets back:
 
 | Field | Used for |
 | --- | --- |
@@ -66,6 +66,7 @@ public landmarks, names only.
 | `suggested_place` + `landmarks` | Place affinity: a suggestion from visible landmarks, reusing the owner's place names when one fits |
 | `alt_text` | Accessibility: the `alt` of the full-size photo in every photo view |
 | `colours`, `cloud_type`, `cloud_cover`, `drama` + `drama_reason`, `mood`, `vantage` | Scoring places, and search later on |
+| `sun` | The visible sunrise: where the disc is against the skyline (breaking, just clear, well above, below, hidden, out of frame), so the photo's time can say when the sun came up there |
 
 Choices worth knowing about:
 
@@ -214,7 +215,7 @@ scores, and the filed preferences. It makes no API calls.
 
 ### What Claude does
 
-- **Planning** (`recommend.ts`, prompt in `prompts/recommend-walk/v3.md`):
+- **Planning** (`recommend.ts`, prompt in `prompts/recommend-walk/v4.md`):
   Claude reads the owner's preferences through the memory tool, then calls
   the four engine tools and decides, weighing stated preferences first,
   then the ranking, then specific past mornings. The answer comes back as
@@ -288,7 +289,7 @@ better, 1 the wrong call.
   sent without a photo, or a photo without a caption, never assumes a place.
   Correcting the place moves the photos labelled with the old one.
 - **A photo** is filed, tagged and acknowledged. With other words, Claude
-  (`walk-buddy.ts`, prompt in `prompts/walk-buddy/v5.md`) logs what they
+  (`walk-buddy.ts`, prompt in `prompts/walk-buddy/v6.md`) logs what they
   say; without, the code just asks. Either way the code then asks with
   buttons for whatever is still missing: the place (last night's
   suggestions first, then the other spots, then Home), then the rating.
@@ -330,14 +331,39 @@ better, 1 the wrong call.
   spots in reach. A spot can keep a walking time beside the drive ("Glen
   Canyon: 30 minute walk, or 4 minute drive and a 10 minute walk"); the
   planner then picks walking or driving for the morning, walking only when it
-  still fits. The plan's time to leave is sunrise less the trip there (taken
-  to match the trip home) and 3 minutes. `/spots` and `/schedule` show what's on file straight
+  still fits. The plan's time to leave is the visible sunrise (below) less
+  the trip there (taken to match the trip home) and 3 minutes. `/spots` and `/schedule` show what's on file straight
   from the database, with no Claude call: each spot's timing and whether
   it fits the next morning, and the weekly rules and dated exceptions.
+- **The visible sunrise.** The sun clears the hills, rooftops or trees
+  at a spot some minutes after the calculated sunrise, and how many depends
+  on the direction it rises, which swings about 60° over a year. So each
+  sighting is a point on the spot's skyline, (compass direction, height),
+  and a morning is predicted from the points within 2° of where the sun
+  rises that day (`skyline.ts`): early November and early February share
+  sightings, and a height becomes the right number of minutes whatever the
+  season's climb rate. With none near, the spot's median elsewhere (rough);
+  with none at all, the calculated sunrise. Photos of the sun already up
+  cap the height, and photos of it still below set a floor. Sightings
+  (`sightings.ts`) come from a photo whose time is the camera's (EXIF or
+  Google Photos, `photos.taken_at_source`) and whose tag puts the sun
+  breaking or just clear, not on Foggy mornings; or from the owner's words,
+  "4, sun up 7:20" in a caption or anything Claude logs with
+  `log_sun_sighting`, kept in `sun_sightings` and preferred to the photo.
+  Photo sightings are read from the photos as they stand, and the place is
+  the morning's, so a corrected place or time carries them along. The plan
+  shows "Sun up 7:21 AM over the skyline there (7:12 at the horizon; seen
+  3 times)", the time to leave counts back from it, reach counts the stay
+  from it, and `spots_for`, `/spots` and the MCP spot list show it. A report
+  reply says the time it took ("Sun up 7:20 by the photo's time."), so a
+  wrong one is easy to correct. `npm run walk -- skyline` prints each
+  place's sightings and how earlier predictions did.
 - **The weekly summary** (`/api/cron/weekly-summary`, Sundays) counts the
   last seven mornings: out, at home, slept in and unreported, ratings, the
   best morning, how often the week's forecasts held, the running held-rate
-  per category, and which preference files changed. `/plan` and `/week` do
+  per category, which preference files changed, and how close the
+  sun-up predictions came on the week's sightings, against the calculated
+  sunrise alone. `/plan` and `/week` do
   the same on demand.
 
 ### Trust

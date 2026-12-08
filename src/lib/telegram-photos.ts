@@ -25,6 +25,8 @@ import { deleteImage, saveImage as saveToBlob } from "./storage";
 import { tagPhoto, type PhotoTag, type TagUsage } from "./tagging";
 import type { TelegramApi } from "./telegram";
 
+type ImportedTime = NonNullable<(typeof photos.$inferInsert)["takenAtSource"]>;
+
 export interface ImportedPhoto {
   id: string;
   date: string;
@@ -118,7 +120,9 @@ export async function importTelegramPhoto(
   const exifTakenAt = takenAtFromExif((await sharp(downloaded).metadata()).exif, env.timezone);
   const original = await decodable(downloaded);
   const sentDate = localDayKey(sentAt, env.timezone);
-  const takenAt = exifTakenAt ?? takenAtWithoutExif(sentAt, sunriseOn(sentDate));
+  const sunrise = sunriseOn(sentDate);
+  const takenAt = exifTakenAt ?? takenAtWithoutExif(sentAt, sunrise);
+  const takenAtSource: ImportedTime = exifTakenAt ? "camera" : takenAt === sunrise ? "sunrise" : "sent";
   const date = localDayKey(takenAt, env.timezone);
 
   // The same shapes ingest.ts asks Google for: a 480px square crop for the
@@ -138,6 +142,7 @@ export async function importTelegramPhoto(
     id,
     date,
     takenAt,
+    takenAtSource,
     filename: `telegram-${date}.jpg`,
     width: width ?? null,
     height: height ?? null,
@@ -160,7 +165,7 @@ export async function movePhoto(id: string, date: string): Promise<void> {
   if (!photo || photo.date === date) return;
   await db
     .update(photos)
-    .set({ date, takenAt: sunriseOn(date), filename: `telegram-${date}.jpg` })
+    .set({ date, takenAt: sunriseOn(date), takenAtSource: "sunrise", filename: `telegram-${date}.jpg` })
     .where(eq(photos.id, id));
   await placeInDays(id, date, photo.date);
 }
@@ -170,7 +175,7 @@ export async function setPhotoTime(id: string, hhmm: string): Promise<Date | nul
   const [photo] = await db.select({ date: photos.date }).from(photos).where(eq(photos.id, id)).limit(1);
   if (!photo) return null;
   const takenAt = zonedTimeToInstant(photo.date, hhmm, env.timezone);
-  await db.update(photos).set({ takenAt }).where(eq(photos.id, id));
+  await db.update(photos).set({ takenAt, takenAtSource: "owner" }).where(eq(photos.id, id));
   return takenAt;
 }
 
@@ -228,7 +233,7 @@ export async function replacePhotos(
     .update(photos)
     .set({
       place: keep?.place ?? remove[0].place,
-      ...(opts.keepOwnTime ? {} : { takenAt: remove[0].takenAt }),
+      ...(opts.keepOwnTime ? {} : { takenAt: remove[0].takenAt, takenAtSource: remove[0].takenAtSource }),
     })
     .where(eq(photos.id, keepId));
   await db.update(days).set({ dayShotId: keepId }).where(eq(days.date, date));

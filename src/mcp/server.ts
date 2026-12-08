@@ -5,7 +5,7 @@
 //
 //   recommend_walk     tonight's plan, as the planning card where MCP Apps render
 //   log_walk           a morning's report; asks for a missing place or rating
-//   list_spots         spots, their timings, and whether each fits tomorrow
+//   list_spots         spots, their timings, sun-up times, and whether each fits tomorrow
 //   forecast_accuracy  how often each forecast category held
 //   find_photos        photos by date, sky and place
 //
@@ -29,6 +29,8 @@ import { planningStartDate } from "@/lib/planning";
 import { HOME_TIMING, onFoot, reachFor } from "@/lib/reach";
 import { recommendWalk, RecommendationSchema, type Recommendation } from "@/lib/recommend";
 import { morningSchedule } from "@/lib/schedule";
+import { loadSightings, sunUpAt } from "@/lib/sightings";
+import { basisText } from "@/lib/skyline";
 import { listSpots, logWalk } from "@/lib/spots";
 import { CATEGORY_ORDER, type VerdictWord } from "@/lib/verdict";
 import { morningReport, SLEPT_IN } from "@/lib/walk-buddy";
@@ -234,7 +236,7 @@ export function createSunwalksServer(): McpServer {
     "list_spots",
     {
       title: "List sunrise spots",
-      description: "The owner's spots with their timings (minutes home from where they watch, the walk for spots that can be walked to as well as driven to, and any walk there after sunrise), and whether each fits a morning's schedule. Travel and geocache spots, which are never recommended, are left out.",
+      description: "The owner's spots with their timings (minutes home from where they watch, the walk for spots that can be walked to as well as driven to, and any walk there after sunrise), when the sun clears the skyline at each (learned from past mornings), and whether each fits a morning's schedule, counting from that sun-up time. Travel and geocache spots, which are never recommended, are left out.",
       inputSchema: z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD; the next sunrise by default.") }),
       outputSchema: z.object({
         date: z.string(),
@@ -250,6 +252,7 @@ export function createSunwalksServer(): McpServer {
             fits: z.enum(["in_reach", "too_far", "unknown"]),
             reason: z.string(),
             onFoot: z.object({ fits: z.enum(["in_reach", "too_far", "unknown"]), reason: z.string() }).nullable(),
+            sunUp: z.object({ time: z.string(), minutesAfterSunrise: z.number(), basis: z.string() }),
           }),
         ),
       }),
@@ -257,14 +260,18 @@ export function createSunwalksServer(): McpServer {
     },
     async ({ date }) => {
       const day = date ?? planningStartDate();
-      const [{ rule, backBy, sunrise }, spotList] = await Promise.all([morningSchedule(day), listSpots()]);
-      const spots = [
+      const [{ rule, backBy, sunrise }, spotList, sightings] = await Promise.all([morningSchedule(day), listSpots(), loadSightings()]);
+      const listed = [
         ...spotList.filter(isRecommendable).map((s) => ({ name: s.name, kind: s.kind as string, timing: s })),
         { name: STAY_IN, kind: "home", timing: HOME_TIMING },
-      ].map(({ name, kind, timing }) => {
-        const r = reachFor(sunrise, rule, backBy, timing, env.timezone);
+      ];
+      const sunUps = sunUpAt(sightings, listed.map((l) => l.name), day);
+      const spots = listed.map(({ name, kind, timing }) => {
+        // Reach counts from when the sun clears the skyline there.
+        const up = sunUps.get(name)!;
+        const r = reachFor(up.at, rule, backBy, timing, env.timezone);
         const walking = onFoot(timing);
-        const w = walking && reachFor(sunrise, rule, backBy, walking, env.timezone);
+        const w = walking && reachFor(up.at, rule, backBy, walking, env.timezone);
         return {
           name,
           kind,
@@ -274,6 +281,11 @@ export function createSunwalksServer(): McpServer {
           fits: r.status,
           reason: r.reason,
           onFoot: w ? { fits: w.status, reason: w.reason } : null,
+          sunUp: {
+            time: formatTime(up.at, env.timezone),
+            minutesAfterSunrise: Math.round((up.at.getTime() - up.sunrise.getTime()) / 60_000),
+            basis: basisText(up),
+          },
         };
       });
       const result = {

@@ -59,6 +59,7 @@ export async function importFromPickerSession(
           id: item.id,
           date: dayKey,
           takenAt,
+          takenAtSource: "camera",
           filename: item.mediaFile.filename,
           width: item.mediaFile.mediaFileMetadata?.width ?? null,
           height: item.mediaFile.mediaFileMetadata?.height ?? null,

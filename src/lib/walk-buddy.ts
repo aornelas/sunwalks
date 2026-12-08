@@ -43,7 +43,7 @@ import { getPhotoSource, normalizePlace } from "./photo-source";
 import { SPOT_KINDS, STAY_IN, type SpotKind } from "./place-scores";
 import { getPlanningResponse, planningStartDate } from "./planning";
 import { recommendModel, recommendWalk, type Recommendation } from "./recommend";
-import { addRule, listRules, morningSchedule, removeRule, sunriseOn, type ScheduleRule } from "./schedule";
+import { addRule, listRules, morningSchedule, removeRule, type ScheduleRule } from "./schedule";
 import { leaveBy, onFoot, reachFor } from "./reach";
 import { addSpot, clearSleptIn, getWalk, listSpots, logWalk, setSpotTiming, timingText, type Spot } from "./spots";
 import {
@@ -58,9 +58,12 @@ import {
   type TelegramUpdate,
 } from "./telegram";
 import { importTelegramPhoto, movePhoto, recentTelegramPhoto, replacePhotos, setPhotoTime, type ImportedPhoto } from "./telegram-photos";
+import { setOwnerSighting, sightingFor, sightingText, sunChecks, sunUpAt, sunUpFor, loadSightings } from "./sightings";
+import { basisText, median, type SunCheck, type SunUp } from "./skyline";
+import type { SunPosition } from "./tagging";
 import { finalText, runToolLoop, type LoopTool } from "./tool-loop";
 
-export const BUDDY_PROMPT_VERSION = "walk-buddy/v5";
+export const BUDDY_PROMPT_VERSION = "walk-buddy/v6";
 
 /** What the owner says (or Claude passes as a place) for a missed sunrise. */
 export const SLEPT_IN = "Slept in";
@@ -172,7 +175,8 @@ function addUsage(total: Usage, more: Partial<Usage>): void {
 
 /** What the plan shows besides Claude's pick: the morning's facts, worked out in code. */
 export interface PlanDetails {
-  sunrise: Date;
+  /** When the sun clears the skyline at the pick, with the calculated sunrise and what the estimate rests on. */
+  sunUp: SunUp;
   /** The forecast's own reason line, when the forecast could be read. */
   forecastReason: string | null;
   /** From the door to the pick's viewpoint, every leg; null when it isn't set. Ignored for Home. */
@@ -189,29 +193,41 @@ function lowerFirst(text: string): string {
   return text.charAt(0).toLowerCase() + text.slice(1);
 }
 
+/** "Sun up 7:21 AM over the skyline there (7:12 at the horizon; seen 3 times)", or the sunrise when nothing's been seen. */
+function sunUpLine(sunUp: SunUp, home: boolean, timeZone: string): string {
+  const where = home ? " from the window" : sunUp.basis === "none" ? "" : " over the skyline there";
+  const up = formatTime(sunUp.at, timeZone);
+  const horizon = formatTime(sunUp.sunrise, timeZone).replace(/ [AP]M$/, "");
+  return sunUp.basis === "none"
+    ? `Sun up ${up}${where} (${basisText(sunUp)})`
+    : `Sun up ${up}${where} (${horizon} at the horizon; ${basisText(sunUp)})`;
+}
+
 /**
  * The evening plan as a few bullets: where to go, the forecast and how far
- * to trust it, when to leave, and the evidence. A suggestion, not a question.
+ * to trust it, when the sun clears the skyline there, when to leave to be
+ * in place for it, and the evidence. A suggestion, not a question.
  */
 export function planMessage(date: string, rec: Recommendation, details: PlanDetails, timeZone: string = env.timezone): string {
-  const sunrise = formatTime(details.sunrise, timeZone);
   const alternatives = rec.alternatives.map((a) => a.spot);
   const sky = details.forecastReason ? lowerFirst(firstSentence(details.forecastReason)) : null;
   // "7 of 9 Foggy forecasts held" → "held 7 of 9"; anything else as it is.
   const odds = lowerFirst(rec.confidence_note.replace(/^(\d+) of (\d+) \w+ forecasts held/, "held $1 of $2"));
-  let leave: string;
-  if (rec.spot === STAY_IN) leave = `Sunrise ${sunrise}, from the window`;
-  else if (details.minutesThere == null) leave = `Leave: travel time to ${rec.spot} isn't set. Sunrise ${sunrise}`;
+  const home = rec.spot === STAY_IN;
+  let leave: string | null = null;
+  if (home) leave = null;
+  else if (details.minutesThere == null) leave = `Leave: travel time to ${rec.spot} isn't set`;
   else {
-    const at = formatTime(leaveBy(details.sunrise, details.minutesThere), timeZone);
+    const at = formatTime(leaveBy(details.sunUp.at, details.minutesThere), timeZone);
     const how = details.mode === "foot" ? " on foot" : details.mode === "car" ? " by car" : "";
-    leave = `Leave ${at}${how} for sunrise at ${sunrise} (${details.minutesThere} min there)`;
+    leave = `Leave ${at}${how} (${details.minutesThere} min there)`;
   }
   return [
     formatShortDate(date),
     `• Go: ${rec.spot}${alternatives.length ? ` (alt: ${alternatives.join(", ")})` : ""}`,
     `• Forecast: ${rec.category}${sky ? `, ${sky}` : ""}; ${odds}`,
-    `• ${leave}`,
+    `• ${sunUpLine(details.sunUp, home, timeZone)}`,
+    ...(leave ? [`• ${leave}`] : []),
     ...rec.insights.slice(0, 3).map((i) => `• ${i.replace(/\.$/, "")}`),
   ].join("\n");
 }
@@ -235,7 +251,7 @@ export async function sendEveningPlan(deps: BuddyDeps, date: string = planningSt
   const spot = spotList.find((s) => s.name === recommendation.spot);
   const walking = recommendation.on_foot && spot?.walkMinutes != null;
   const text = planMessage(date, recommendation, {
-    sunrise: sunriseOn(date),
+    sunUp: await sunUpFor(recommendation.spot, date),
     forecastReason,
     minutesThere: (walking ? spot?.walkMinutes : spot?.minutesHome) ?? null,
     mode: spot?.walkMinutes == null ? null : walking ? "foot" : "car",
@@ -274,19 +290,45 @@ export async function morningReport(date: string): Promise<MorningReport> {
 }
 
 /**
- * A caption that is only a rating ("4"), or one of the places and a rating
- * ("Twin Peaks, 4"). Null for anything else, which is Claude's to read.
+ * A morning time from a caption's end: "sun up by 7:20", "sun up 7:20",
+ * "up 7:20" or "7:20am". "HH:MM", 24-hour, and the words before it; null
+ * when there's none. A bare "7:20" isn't taken: it could mean anything.
  */
-export function parseQuickReport(caption: string, spotNames: string[]): { place: string | null; rating: number } | null {
-  const text = normalizePlace(caption)?.toLowerCase();
+export function parseSunUp(text: string): { hhmm: string; rest: string } | null {
+  const match =
+    /(?:^|[\s,;]+)(?:(?:sun\s+)?up\s+(?:by\s+|at\s+)?(\d{1,2})[:.](\d{2})(?:\s*a\.?m\.?)?|(\d{1,2})[:.](\d{2})\s*a\.?m\.?)$/i.exec(text);
+  if (!match) return null;
+  const hour = Number(match[1] ?? match[3]);
+  const minute = Number(match[2] ?? match[4]);
+  if (hour < 3 || hour > 11 || minute > 59) return null;
+  return { hhmm: `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`, rest: text.slice(0, match.index).trim() };
+}
+
+export interface QuickReport {
+  place: string | null;
+  rating: number;
+  /** When the owner says the sun came up, "HH:MM"; null when the caption doesn't say. */
+  sunUp: string | null;
+}
+
+/**
+ * A caption that is only a rating ("4"), or one of the places and a rating
+ * ("Twin Peaks, 4"), either one with the time the sun came up after it
+ * ("4, sun up by 7:20"). Null for anything else, which is Claude's to read.
+ */
+export function parseQuickReport(caption: string, spotNames: string[]): QuickReport | null {
+  let text = normalizePlace(caption)?.toLowerCase();
   if (!text) return null;
-  if (/^[1-5]$/.test(text)) return { place: null, rating: Number(text) };
+  const sun = parseSunUp(text);
+  if (sun) text = sun.rest;
+  const sunUp = sun?.hhmm ?? null;
+  if (/^[1-5]$/.test(text)) return { place: null, rating: Number(text), sunUp };
   const places = [...spotNames, STAY_IN];
   // A spot can end in a number ("Pier 4"): its name alone isn't a rating.
   if (places.some((p) => p.toLowerCase() === text)) return null;
   const match = /^(.+?)(?: ?, ?| )([1-5])$/.exec(text);
   const place = match && places.find((p) => p.toLowerCase() === match[1]);
-  return place ? { place, rating: Number(match[2]) } : null;
+  return place ? { place, rating: Number(match[2]), sunUp } : null;
 }
 
 /** A report is done with a photo, a place and a rating, or once the owner says they slept in. */
@@ -582,6 +624,31 @@ function buddyTools(run: MessageRun, client: Anthropic): LoopTool[] {
     },
     {
       definition: {
+        name: "log_sun_sighting",
+        description:
+          "Records when the sun came up over the skyline (hills, rooftops, trees) where the owner watched, from their words: \"sun up 7:20\", \"it only cleared the trees at 7:26\" (exact); \"it was already up when I got there at 7:25\" (by); \"still nothing at 7:15\" (after). Later plans learn each spot's skyline from these, so the time to leave fits when the sun really shows. Their word replaces what the photo's time said. A null time removes what they said before.",
+        strict: true,
+        input_schema: {
+          type: "object",
+          properties: {
+            date: { type: ["string", "null"], description: `YYYY-MM-DD. Null for ${run.defaultDate}.` },
+            time: { type: ["string", "null"], description: "HH:MM, 24-hour, their local time. Null to remove." },
+            kind: { type: "string", enum: ["exact", "by", "after"] },
+          },
+          required: ["date", "time", "kind"],
+          additionalProperties: false,
+        },
+      },
+      async run(input) {
+        const { date, time, kind } = input as { date: string | null; time: string | null; kind: "exact" | "by" | "after" };
+        const d = checkDate(run, date);
+        await setOwnerSighting(d, time, kind);
+        const now = await sightingFor(d);
+        return { date: d, onFile: now ? sightingText(now) : "nothing: no time from them or the photos" };
+      },
+    },
+    {
+      definition: {
         name: "add_spot",
         description:
           "Adds a place the owner walked to that isn't one of their spots yet, with its timing when they've said it: minutes_home is from where they watch the sunrise back to their door the quickest way, every leg included; walk_minutes is walking the whole way from home, for a spot they can walk to as well as drive to; loop_minutes is a walk there after sunrise.",
@@ -728,13 +795,24 @@ function describeReport(r: MorningReport): string {
     .join("; ");
 }
 
+/** The tag's sun position, as Claude reads it in the context. */
+const SUN_WORDS: Record<SunPosition, string> = {
+  breaking: "is breaking the skyline",
+  just_clear: "has just cleared the skyline",
+  well_above: "is well above the skyline",
+  below: "hasn't come up yet",
+  hidden: "is hidden by cloud or fog",
+  out_of_frame: "isn't in the frame",
+};
+
 /** What Claude is told ahead of the owner's message. */
 async function messageContext(run: MessageRun, spotList: Spot[], message: TelegramMessage, sentAt: Date): Promise<string> {
-  const [report, suggested, fromWeb, chat] = await Promise.all([
+  const [report, suggested, fromWeb, chat, sighting] = await Promise.all([
     morningReport(run.defaultDate),
     suggestedFor(run.defaultDate),
     webPhotoCount(run.defaultDate),
     recentChat(sentAt),
+    sightingFor(run.defaultDate),
   ]);
   const spots = spotList
     .map((s) => `- ${s.name} (${s.kind}; ${timingText(s)})`)
@@ -743,6 +821,7 @@ async function messageContext(run: MessageRun, spotList: Spot[], message: Telegr
     `Today is ${run.today}. This message is about the morning of ${run.defaultDate} unless the owner's words name another.`,
     `Reported for ${run.defaultDate} so far: ${describeReport(report)}${fromWeb ? ` (${fromWeb === report.photos ? "" : `${fromWeb} of them `}added in the web app)` : ""}.`,
     `Last night's suggestions for it: ${suggested.join(", ") || "none"}.`,
+    `When the sun came up that morning, on file: ${sighting ? `${sightingText(sighting)}${sighting.source === "owner" ? " (their word)" : ""}` : "nothing"}.`,
     `The owner's spots:\n${spots || "- none yet"}`,
   ];
   if (chat.length) {
@@ -761,7 +840,7 @@ async function messageContext(run: MessageRun, spotList: Spot[], message: Telegr
           : `The owner sent a photo with no record of when it was taken (Telegram strips it); it's filed under ${p.date} at ${formatTime(p.takenAt, env.timezone)}, a guess, unless their words say it's from another morning. If you log another morning for it, the photo moves there with the report. If they say what time they took it, pass it as photo_time.`,
         `Claude's reading of it: sky ${p.tag.observed_category} (${p.tag.category_confidence} confidence), drama ${p.tag.drama} of 10: ${p.tag.drama_reason}`,
         `${p.tag.alt_text}`,
-        `Suggested place: ${p.tag.suggested_place ?? "none"}; landmarks: ${p.tag.landmarks.join(", ") || "none"}; vantage: ${p.tag.vantage}.`,
+        `Suggested place: ${p.tag.suggested_place ?? "none"}; landmarks: ${p.tag.landmarks.join(", ") || "none"}; vantage: ${p.tag.vantage}; the sun ${SUN_WORDS[p.tag.sun]}.`,
       ].join("\n"),
     );
   } else {
@@ -779,6 +858,15 @@ async function isLaterAlbumPhoto(update: TelegramUpdate): Promise<boolean> {
     .from(telegramUpdates)
     .where(and(eq(telegramUpdates.mediaGroupId, group), lt(telegramUpdates.updateId, update.update_id)));
   return n > 0;
+}
+
+/**
+ * " Sun up 7:20 by the photo's time." after a report's first line, so the
+ * owner sees the time the skyline learns from, and can correct it in words.
+ */
+async function sunNote(date: string): Promise<string> {
+  const s = await sightingFor(date);
+  return s ? ` ${sightingText(s)}` : "";
 }
 
 /**
@@ -812,10 +900,12 @@ async function logQuickReport(deps: BuddyDeps, run: MessageRun, message: Telegra
     source: "telegram",
   });
   await setMorningPlace(photo.date, place, before.place);
+  // A time too far from sunrise to be the sun coming up is left out, not a failed report.
+  if (quick.sunUp) await setOwnerSighting(photo.date, quick.sunUp).catch(() => {});
 
   // An assumed place says so, in the chat and so in what Claude reads if it's corrected.
   const assumed = known ? "" : " I went with the recommended spot; if you were elsewhere, tell me where.";
-  const heading = `${day}: got it, a ${photo.tag.observed_category.toLowerCase()} sky.${assumed}`;
+  const heading = `${day}: got it, a ${photo.tag.observed_category.toLowerCase()} sky.${await sunNote(photo.date)}${assumed}`;
   await deps.api.call("sendMessage", {
     chat_id: deps.chatId,
     text: withStatus(heading, reportStatus(await morningReport(photo.date))),
@@ -850,7 +940,7 @@ async function handleMessage(deps: BuddyDeps, update: TelegramUpdate, message: T
     const report = await morningReport(photo.date);
     await setPhotoPlace(photo.id, report.place);
     if (await isLaterAlbumPhoto(update)) return;
-    const heading = `${formatShortDate(photo.date)}: got it, a ${photo.tag.observed_category.toLowerCase()} sky.`;
+    const heading = `${formatShortDate(photo.date)}: got it, a ${photo.tag.observed_category.toLowerCase()} sky.${await sunNote(photo.date)}`;
     if (isComplete(report)) await deps.api.call("sendMessage", { chat_id: deps.chatId, text: withStatus(heading, reportStatus(report)) });
     else await askForMissing(deps, report, heading);
     return;
@@ -957,7 +1047,21 @@ function plural(n: number, one: string, many: string): string {
 }
 
 /** "What I learned" for the seven mornings before `today`, in plain counting. No Claude call. */
-export function weeklySummaryText(today: string, mornings: MorningRecord[], changedMemory: string[]): string {
+/**
+ * How the sun-up predictions did on the week's sightings, against the
+ * calculated sunrise the plan used before; null with nothing to check.
+ */
+export function sunCheckLine(checks: SunCheck[]): string | null {
+  const predicted = checks.filter((c) => c.basis !== "none");
+  if (checks.length === 0) return null;
+  const off = (values: number[]) => Math.round(median(values.map(Math.abs)));
+  const late = `the calculated sunrise was off by ${off(checks.map((c) => c.lateMinutes))} min`;
+  const times = plural(checks.length, "sun-up time", "sun-up times");
+  if (predicted.length === 0) return `${times} logged; ${late} (median). No predictions to check yet.`;
+  return `${times} logged. Predicted within ${off(predicted.map((c) => c.errorMinutes))} min (median, ${predicted.length} predicted); ${late}.`;
+}
+
+export function weeklySummaryText(today: string, mornings: MorningRecord[], changedMemory: string[], sunChecks: SunCheck[] = []): string {
   const start = addDays(today, -7);
   const week = mornings.filter((m) => m.date >= start && m.date < today);
   const out = week.filter((m) => m.spot && !m.stayedIn);
@@ -988,20 +1092,23 @@ export function weeklySummaryText(today: string, mornings: MorningRecord[], chan
   );
   const overall = computeCalibration(mornings).byCategory.filter((c) => c.forecasts > 0);
   if (overall.length) lines.push(`So far: ${overall.map(describeConfidence).join("; ")}.`);
+  const sun = sunCheckLine(sunChecks.filter((c) => c.date >= start && c.date < today));
+  if (sun) lines.push(sun);
   if (changedMemory.length) lines.push(`Preferences updated: ${changedMemory.map((p) => p.replace("/memories/", "")).join(", ")}.`);
   return lines.join("\n");
 }
 
 export async function sendWeeklySummary(deps: Pick<BuddyDeps, "api" | "chatId">, today: string): Promise<void> {
   const start = addDays(today, -7);
-  const [mornings, changed] = await Promise.all([
+  const [mornings, changed, checks] = await Promise.all([
     loadMornings(),
     db
       .select({ path: memoryFiles.path })
       .from(memoryFiles)
       .where(gte(memoryFiles.updatedAt, new Date(`${start}T00:00:00Z`))),
+    sunChecks(),
   ]);
-  await deps.api.call("sendMessage", { chat_id: deps.chatId, text: weeklySummaryText(today, mornings, changed.map((c) => c.path)) });
+  await deps.api.call("sendMessage", { chat_id: deps.chatId, text: weeklySummaryText(today, mornings, changed.map((c) => c.path), checks) });
 }
 
 // ─── What's on file ──────────────────────────────────────────────────────
@@ -1042,19 +1149,33 @@ function morningHeading(date: string, plan: MorningPlan): string {
   return `${formatShortDate(date)}: sunrise ${formatTime(plan.sunrise, env.timezone)}, ${plan.rule.label}, ${dayRuleText(plan.rule)}.`;
 }
 
-/** Each spot's timing, and whether it fits the next morning. */
-export function spotsText(date: string, spotList: Spot[], plan: MorningPlan): string {
+/** "Sun up 7:21 AM (seen 3 times)". */
+function sunUpPhrase(sunUp: SunUp | undefined, timeZone: string = env.timezone): string {
+  return sunUp ? `Sun up ${formatTime(sunUp.at, timeZone)} (${basisText(sunUp)})` : "";
+}
+
+/**
+ * Each spot's timing, when the sun clears its skyline, and whether it fits
+ * the next morning: the stay starts when the sun is up there, not at the
+ * calculated sunrise.
+ */
+export function spotsText(date: string, spotList: Spot[], plan: MorningPlan, sunUps: Map<string, SunUp> = new Map()): string {
   if (spotList.length === 0) return `No spots yet. Tell me where you watch the sunrise and how long it takes to get home.`;
   const lines = spotList.map((s) => {
     const timing = timingText(s);
+    const sun = sunUps.get(s.name);
+    const sunText = sun ? ` ${sunUpPhrase(sun)}.` : "";
     // With no time to be back everything fits, and the heading already says so.
-    if (!plan.backBy) return `${s.name}: ${timing}.`;
-    const reach = reachFor(plan.sunrise, plan.rule, plan.backBy, s, env.timezone);
+    if (!plan.backBy) return `${s.name}: ${timing}.${sunText}`;
+    const start = sun?.at ?? plan.sunrise;
+    const reach = reachFor(start, plan.rule, plan.backBy, s, env.timezone);
     const mark = reach.status === "in_reach" ? "✓" : reach.status === "too_far" ? "✗" : "?";
     const walking = onFoot(s);
-    const walk = walking ? ` On foot, ${reachFor(plan.sunrise, plan.rule, plan.backBy, walking, env.timezone).reason}.` : "";
-    return `${mark} ${s.name}: ${timing}. ${reach.reason[0].toUpperCase()}${reach.reason.slice(1)}.${walk}`;
+    const walk = walking ? ` On foot, ${reachFor(start, plan.rule, plan.backBy, walking, env.timezone).reason}.` : "";
+    return `${mark} ${s.name}: ${timing}.${sunText} ${reach.reason[0].toUpperCase()}${reach.reason.slice(1)}.${walk}`;
   });
+  const home = sunUps.get(STAY_IN);
+  if (home && home.basis !== "none") lines.push(`${STAY_IN}: ${sunUpPhrase(home)} from the window.`);
   return [morningHeading(date, plan), lines.join("\n"), CHANGE_HINT].join("\n\n");
 }
 
@@ -1080,8 +1201,9 @@ export function scheduleText(date: string, rules: ScheduleRule[], plan: MorningP
 }
 
 async function sendSpots(deps: BuddyDeps, date: string): Promise<void> {
-  const [spotList, plan] = await Promise.all([listSpots(), morningSchedule(date)]);
-  await deps.api.call("sendMessage", { chat_id: deps.chatId, text: spotsText(date, spotList, plan) });
+  const [spotList, plan, sightings] = await Promise.all([listSpots(), morningSchedule(date), loadSightings()]);
+  const sunUps = sunUpAt(sightings, [...spotList.map((s) => s.name), STAY_IN], date);
+  await deps.api.call("sendMessage", { chat_id: deps.chatId, text: spotsText(date, spotList, plan, sunUps) });
 }
 
 async function sendSchedule(deps: BuddyDeps, date: string): Promise<void> {
@@ -1093,7 +1215,7 @@ async function sendSchedule(deps: BuddyDeps, date: string): Promise<void> {
 
 const HELP = [
   "I keep your sunrise log. Each evening I send a plan for the next morning.",
-  "Each morning, send a photo (from the window counts). Caption it with just a number, 1 to 5, and I'll log the recommended spot. Went elsewhere? Put the place first (\"Crissy Field, 4\"). A few words work too, and I'll ask for anything missing. Late is fine: send the photo as a file to keep its date, or say which morning it was.",
+  "Each morning, send a photo (from the window counts). Caption it with just a number, 1 to 5, and I'll log the recommended spot. Went elsewhere? Put the place first (\"Crissy Field, 4\"). If you shot after the sun came up, add when it did (\"4, sun up 7:20\"). A few words work too, and I'll ask for anything missing. Late is fine: send the photo as a file to keep its date, or say which morning it was.",
   "Tell me your schedule (\"back by 7:50 on school days\", \"no school Friday\") and how long spots take (\"Crissy Field: 10 min drive, 15 min walk\"), and the plan only suggests what fits.",
   "/plan plans the next morning now. /spots and /schedule show what I have on file. /week sends what I've learned this week.",
 ].join("\n\n");

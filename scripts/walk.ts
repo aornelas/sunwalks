@@ -12,13 +12,17 @@
 //   npm run walk -- schedule-add "no school" --days 0,1,2,3,4,5,6 --from 2026-11-11 --stay 20
 //   npm run walk -- schedule-remove 3
 //   npm run walk -- reach [YYYY-MM-DD]                      which spots fit a morning (tomorrow by default)
+//   npm run walk -- sun 2026-12-07 07:20 [--by|--after]     when the sun came up that morning (--clear removes it)
+//   npm run walk -- skyline [YYYY-MM-DD]                    sightings per place, the sun-up times they predict, and how past predictions did
 import "dotenv/config";
 import { formatTime } from "../src/lib/dates";
 import { env } from "../src/lib/env";
 import { SPOT_KINDS, STAY_IN, type SpotKind } from "../src/lib/place-scores";
 import { planningStartDate } from "../src/lib/planning";
 import { HOME_TIMING, reachFor } from "../src/lib/reach";
-import { addRule, listRules, morningSchedule, removeRule } from "../src/lib/schedule";
+import { addRule, listRules, morningSchedule, removeRule, sunriseOn } from "../src/lib/schedule";
+import { loadSightings, setOwnerSighting, sightingFor, sightingText, sunChecks, sunUpAt } from "../src/lib/sightings";
+import { basisText, median } from "../src/lib/skyline";
 import { addSpot, listSpots, logWalk, setSpotTiming, timingText } from "../src/lib/spots";
 
 const KINDS = SPOT_KINDS;
@@ -109,19 +113,55 @@ async function main() {
     }
     case "reach": {
       const date = args[0] ?? planningStartDate();
-      const { rule, backBy, sunrise } = await morningSchedule(date);
+      const [{ rule, backBy, sunrise }, spotList, sightings] = await Promise.all([morningSchedule(date), listSpots(), loadSightings()]);
       console.log(
         `${date}: sunrise ${formatTime(sunrise, env.timezone)}; ${rule.label}, ${rule.backBy ? `back by ${rule.backBy}` : "no time to be back"}, stay ${rule.stayMinutes} min`,
       );
-      const timings = [...(await listSpots()).map((s) => [s.name, s] as const), [STAY_IN, HOME_TIMING] as const];
+      const timings = [...spotList.map((s) => [s.name, s] as const), [STAY_IN, HOME_TIMING] as const];
+      const sunUps = sunUpAt(sightings, timings.map(([name]) => name), date);
       for (const [name, timing] of timings) {
-        const r = reachFor(sunrise, rule, backBy, timing, env.timezone);
-        console.log(`  ${r.status === "in_reach" ? "✓" : r.status === "too_far" ? "✗" : "?"} ${name}: ${r.reason}`);
+        const up = sunUps.get(name)!;
+        const r = reachFor(up.at, rule, backBy, timing, env.timezone);
+        console.log(
+          `  ${r.status === "in_reach" ? "✓" : r.status === "too_far" ? "✗" : "?"} ${name}: sun up ${formatTime(up.at, env.timezone)} (${basisText(up)}); ${r.reason}`,
+        );
       }
       break;
     }
+    case "sun": {
+      const [date, time] = args;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date ?? "")) throw new Error("Usage: sun YYYY-MM-DD HH:MM [--by|--after], or sun YYYY-MM-DD --clear");
+      const clear = args.includes("--clear");
+      await setOwnerSighting(date, clear ? null : time, args.includes("--by") ? "by" : args.includes("--after") ? "after" : "exact");
+      const now = await sightingFor(date);
+      console.log(`${date}: ${now ? sightingText(now) : "nothing on file."}`);
+      break;
+    }
+    case "skyline": {
+      const date = args[0] ?? planningStartDate();
+      const sightings = await loadSightings();
+      const places = [...new Set(sightings.map((s) => s.place))].sort();
+      const sunUps = sunUpAt(sightings, places, date);
+      console.log(`${date}: calculated sunrise ${formatTime(sunriseOn(date), env.timezone)}`);
+      for (const place of places) {
+        const mine = sightings.filter((s) => s.place === place);
+        const count = (k: string) => mine.filter((s) => s.kind === k).length;
+        const up = sunUps.get(place)!;
+        console.log(
+          `  ${place}: ${count("exact")} timed, ${count("by")} already up, ${count("after")} not yet; sun up ${formatTime(up.at, env.timezone)} (${basisText(up)}, skyline ${up.height.toFixed(2)}°)`,
+        );
+      }
+      const checks = await sunChecks();
+      const predicted = checks.filter((c) => c.basis !== "none");
+      const off = (xs: number[]) => (xs.length ? median(xs.map(Math.abs)).toFixed(1) : "-");
+      console.log(
+        `Self-check: ${checks.length} timed mornings; calculated sunrise off by ${off(checks.map((c) => c.lateMinutes))} min (median); ` +
+          `predictions from earlier mornings off by ${off(predicted.map((c) => c.errorMinutes))} min over ${predicted.length}.`,
+      );
+      break;
+    }
     default:
-      throw new Error("Commands: log, stayed-in, slept-in, add-spot, timing, spots, schedule, schedule-add, schedule-remove, reach");
+      throw new Error("Commands: log, stayed-in, slept-in, add-spot, timing, spots, schedule, schedule-add, schedule-remove, reach, sun, skyline");
   }
   process.exit(0);
 }

@@ -19,11 +19,13 @@ import { jsonSchemaFor } from "./json-schema";
 import { getPlanningResponse } from "./planning";
 import { HOME_TIMING, onFoot, reachFor, type DayRule, type Reach } from "./reach";
 import { morningSchedule } from "./schedule";
+import { loadSightings, sunUpAt } from "./sightings";
+import { basisText, type SunUp } from "./skyline";
 import { listSpots } from "./spots";
 import { runToolLoop, finalText, type LoopEvent, type LoopTool, type LoopTrace } from "./tool-loop";
 import { buildReason, CATEGORY_ORDER, type VerdictWord } from "./verdict";
 
-export const RECOMMEND_PROMPT_VERSION = "recommend-walk/v3";
+export const RECOMMEND_PROMPT_VERSION = "recommend-walk/v4";
 
 export function recommendModel(): string {
   return process.env.RECOMMEND_MODEL || "claude-opus-5-5";
@@ -66,22 +68,37 @@ interface EngineData {
   reach: Map<string, Reach>;
   /** The same, walking the whole way, for spots that can be walked to as well as driven to. */
   walkReach: Map<string, { minutes: number; reach: Reach }>;
+  /** When the sun clears the skyline at each spot (Home included) that morning. */
+  sunUps: Map<string, SunUp>;
 }
 
 async function loadEngineData(date: string): Promise<EngineData> {
-  const [all, allSpots, { rule, backBy, sunrise }] = await Promise.all([loadMornings(), listSpots(), morningSchedule(date)]);
+  const [all, allSpots, { rule, backBy }, sightings] = await Promise.all([
+    loadMornings(),
+    listSpots(),
+    morningSchedule(date),
+    loadSightings(),
+  ]);
   const spotList = allSpots.filter(isRecommendable);
+  // Only what was seen before the planned morning, as with the mornings.
+  const sunUps = sunUpAt(
+    sightings.filter((s) => s.date < date),
+    [...spotList.map((s) => s.name), STAY_IN],
+    date,
+  );
   const mornings = all.filter((m) => m.date < date);
+  // The stay starts when the sun is up over the spot's skyline, not at the calculated sunrise.
+  const start = (name: string) => sunUps.get(name)!.at;
   const reach = new Map(
     [...spotList.map((s) => [s.name, s] as const), [STAY_IN, HOME_TIMING] as const].map(([name, timing]) => [
       name,
-      reachFor(sunrise, rule, backBy, timing, env.timezone),
+      reachFor(start(name), rule, backBy, timing, env.timezone),
     ]),
   );
   const walkReach = new Map(
     spotList.flatMap((s) => {
       const walking = onFoot(s);
-      return walking ? [[s.name, { minutes: walking.minutesHome!, reach: reachFor(sunrise, rule, backBy, walking, env.timezone) }] as const] : [];
+      return walking ? [[s.name, { minutes: walking.minutesHome!, reach: reachFor(start(s.name), rule, backBy, walking, env.timezone) }] as const] : [];
     }),
   );
   return {
@@ -93,6 +110,18 @@ async function loadEngineData(date: string): Promise<EngineData> {
     rule,
     reach,
     walkReach,
+    sunUps,
+  };
+}
+
+/** When the sun clears a spot's skyline, how late that is, and what it rests on. */
+function sunUpFor(data: EngineData, spot: string) {
+  const s = data.sunUps.get(spot);
+  if (!s) return null;
+  return {
+    time: formatTime(s.at, env.timezone),
+    minutesAfterSunrise: Math.round((s.at.getTime() - s.sunrise.getTime()) / 60_000),
+    basis: basisText(s),
   };
 }
 
@@ -182,7 +211,7 @@ function buildTools(data: EngineData): LoopTool[] {
       definition: {
         name: "spots_for",
         description:
-          "The owner's spots (and Home, for staying in) ranked for a forecast category, split by whether each fits the planned morning's schedule. `expected` (0 to 1) blends how each spot has gone on each kind of sky (mostly the owner's ratings) with how likely each sky is given this forecast; spots with few walks lean on a default for their kind (high places for colour, forest for fog, a short walk for clear skies, home for rain). `reach` says why a spot does or doesn't fit: sunrise, plus the time they stay, plus any walk there, plus the trip home, against the time they must be back. A spot that can be walked to as well as driven to has `onFoot`: the walk's minutes and whether walking the whole way still fits (its `reach` and `status` are the drive's).",
+          "The owner's spots (and Home, for staying in) ranked for a forecast category, split by whether each fits the planned morning's schedule. `expected` (0 to 1) blends how each spot has gone on each kind of sky (mostly the owner's ratings) with how likely each sky is given this forecast; spots with few walks lean on a default for their kind (high places for colour, forest for fog, a short walk for clear skies, home for rain). `sunUp` is when the sun clears the hills, rooftops or trees there, learned from past mornings (how late after the calculated sunrise, and how many mornings it rests on). `reach` says why a spot does or doesn't fit: that sun-up time, plus the time they stay, plus any walk there, plus the trip home, against the time they must be back. A spot that can be walked to as well as driven to has `onFoot`: the walk's minutes and whether walking the whole way still fits (its `reach` and `status` are the drive's).",
         strict: true,
         input_schema: categoryInput,
       },
@@ -199,6 +228,7 @@ function buildTools(data: EngineData): LoopTool[] {
           reach: data.reach.get(s.spot)?.reason ?? null,
           status: data.reach.get(s.spot)?.status ?? "unknown",
           onFoot: onFootFor(data, s.spot),
+          sunUp: sunUpFor(data, s.spot),
         }));
         const { rule } = data;
         return {

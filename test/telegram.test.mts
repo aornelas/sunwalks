@@ -16,6 +16,7 @@ import type { Recommendation } from "../src/lib/recommend";
 import type { Spot } from "../src/lib/spots";
 import type { MorningPlan, MorningReport } from "../src/lib/walk-buddy";
 import type { ScheduleRule } from "../src/lib/schedule";
+import type { SunUp } from "../src/lib/skyline";
 
 test("the webhook secret must match exactly", () => {
   assert.equal(secretMatches("s3cret", "s3cret"), true);
@@ -75,12 +76,16 @@ const rec: Recommendation = {
 // 7:24:40 am in San Francisco.
 const sunrise = new Date("2026-10-30T14:24:40Z");
 const LA = "America/Los_Angeles";
+/** No sightings: the sun is taken to be up at the calculated sunrise. */
+const unseen: SunUp = { at: sunrise, sunrise, height: 0, basis: "none", mornings: 0 };
+/** Seen three times: the skyline there holds the sun back 9 minutes. */
+const seen: SunUp = { at: new Date(sunrise.getTime() + 9 * 60_000), sunrise, height: 1.4, basis: "nearby", mornings: 3 };
 
-test("the evening plan is bullets: the pick, the forecast, when to leave, then the evidence", () => {
+test("the evening plan is bullets: the pick, the forecast, sun up, when to leave, then the evidence", () => {
   const text = planMessage(
     "2026-10-30",
     rec,
-    { sunrise, forecastReason: "Marine layer to 900 ft. Above it if you go high, grey if you don't.", minutesThere: 20, mode: null },
+    { sunUp: seen, forecastReason: "Marine layer to 900 ft. Above it if you go high, grey if you don't.", minutesThere: 20, mode: null },
     LA,
   );
   assert.equal(
@@ -89,36 +94,45 @@ test("the evening plan is bullets: the pick, the forecast, when to leave, then t
       "Fri 30",
       "• Go: Glen Canyon (alt: Twin Peaks)",
       "• Forecast: Foggy, marine layer to 900 ft; held 7 of 9",
-      // 7:24:40 less 20 minutes there and 3 to spare is 7:01:40, rounded down.
-      "• Leave 7:01 AM for sunrise at 7:24 AM (20 min there)",
+      "• Sun up 7:33 AM over the skyline there (7:24 at the horizon; seen 3 times)",
+      // 7:33:40 less 20 minutes there and 3 to spare is 7:10:40, rounded down.
+      "• Leave 7:10 AM (20 min there)",
       "• Fog suits the forest",
       "• Rated it 5 the last two Foggy mornings",
     ].join("\n"),
   );
 });
 
+test("with no sightings yet the plan times everything from the calculated sunrise, and says so", () => {
+  const text = planMessage("2026-10-30", rec, { sunUp: unseen, forecastReason: null, minutesThere: 20, mode: null }, LA);
+  assert.match(text, /• Sun up 7:24 AM \(no sightings here yet\)\n• Leave 7:01 AM \(20 min there\)/);
+  const rough = planMessage("2026-10-30", rec, { sunUp: { ...seen, basis: "rough", mornings: 1 }, forecastReason: null, minutesThere: 20, mode: null }, LA);
+  assert.match(rough, /• Sun up 7:33 AM over the skyline there \(7:24 at the horizon; rough, from 1 sighting at other times of year\)/);
+});
+
 test("the plan says so when the pick's travel time isn't set, or when it's Home", () => {
-  const unset = planMessage("2026-10-30", rec, { sunrise, forecastReason: null, minutesThere: null, mode: null }, LA);
-  assert.match(unset, /• Leave: travel time to Glen Canyon isn't set\. Sunrise 7:24 AM/);
+  const unset = planMessage("2026-10-30", rec, { sunUp: unseen, forecastReason: null, minutesThere: null, mode: null }, LA);
+  assert.match(unset, /• Leave: travel time to Glen Canyon isn't set\n/);
   assert.match(unset, /• Forecast: Foggy; held 7 of 9\n/);
   const home = planMessage(
     "2026-10-30",
     { ...rec, spot: STAY_IN, alternatives: [], confidence_note: "No Wet forecasts checked against a photo yet" },
-    { sunrise, forecastReason: null, minutesThere: 20, mode: null },
+    { sunUp: seen, forecastReason: null, minutesThere: 20, mode: null },
     LA,
   );
   assert.match(home, /• Go: Home\n/);
   assert.match(home, /; no Wet forecasts checked against a photo yet\n/);
-  assert.match(home, /• Sunrise 7:24 AM, from the window/);
+  assert.match(home, /• Sun up 7:33 AM from the window \(7:24 at the horizon; seen 3 times\)/);
   assert.doesNotMatch(home, /Leave/);
 });
 
 test("for a spot that can be walked to or driven to, the plan says which, and leaves by that trip", () => {
-  const walk = planMessage("2026-10-30", { ...rec, on_foot: true }, { sunrise, forecastReason: null, minutesThere: 30, mode: "foot" }, LA);
+  const walk = planMessage("2026-10-30", { ...rec, on_foot: true }, { sunUp: unseen, forecastReason: null, minutesThere: 30, mode: "foot" }, LA);
   // 7:24:40 less 30 and 3 is 6:51:40.
-  assert.match(walk, /• Leave 6:51 AM on foot for sunrise at 7:24 AM \(30 min there\)/);
-  const drive = planMessage("2026-10-30", rec, { sunrise, forecastReason: null, minutesThere: 14, mode: "car" }, LA);
-  assert.match(drive, /• Leave 7:07 AM by car for sunrise at 7:24 AM \(14 min there\)/);
+  assert.match(walk, /• Leave 6:51 AM on foot \(30 min there\)/);
+  const drive = planMessage("2026-10-30", rec, { sunUp: seen, forecastReason: null, minutesThere: 14, mode: "car" }, LA);
+  // 7:33:40 less 14 and 3 is 7:16:40.
+  assert.match(drive, /• Leave 7:16 AM by car \(14 min there\)/);
 });
 
 test("the place buttons put last night's suggestions first and Home last, two to a row", () => {
@@ -136,14 +150,28 @@ test("a caption that's only a rating, or a known place and a rating, is a quick 
   const names = ["Twin Peaks", "Crissy Field", "Pier", "Pier 4"];
   const parse = (caption: string) => parseQuickReport(caption, names);
 
-  for (const n of [1, 2, 3, 4, 5]) assert.deepEqual(parse(String(n)), { place: null, rating: n });
-  assert.deepEqual(parse(" 4\n"), { place: null, rating: 4 });
+  for (const n of [1, 2, 3, 4, 5]) assert.deepEqual(parse(String(n)), { place: null, rating: n, sunUp: null });
+  assert.deepEqual(parse(" 4\n"), { place: null, rating: 4, sunUp: null });
   for (const caption of ["Twin Peaks, 5", "twin peaks,5", "Twin  Peaks 5", "Twin Peaks , 5", "Twin Peaks\n5"]) {
-    assert.deepEqual(parse(caption), { place: "Twin Peaks", rating: 5 }, caption);
+    assert.deepEqual(parse(caption), { place: "Twin Peaks", rating: 5, sunUp: null }, caption);
   }
-  assert.deepEqual(parse("home, 3"), { place: STAY_IN, rating: 3 });
-  assert.deepEqual(parse("Pier 4, 2"), { place: "Pier 4", rating: 2 });
+  assert.deepEqual(parse("home, 3"), { place: STAY_IN, rating: 3, sunUp: null });
+  assert.deepEqual(parse("Pier 4, 2"), { place: "Pier 4", rating: 2, sunUp: null });
   assert.equal(parse("Pier 4"), null, "a spot's name ending in a number isn't a rating");
+});
+
+test("a quick report can end with when the sun came up", () => {
+  const names = ["Twin Peaks", "Pier 4"];
+  const parse = (caption: string) => parseQuickReport(caption, names);
+  for (const caption of ["4, sun up by 7:20", "4 sun up 7:20", "4, up 7:20", "4, up at 7:20", "4, 7:20am", "4 7:20 a.m.", "4; Sun Up By 7.20"]) {
+    assert.deepEqual(parse(caption), { place: null, rating: 4, sunUp: "07:20" }, caption);
+  }
+  assert.deepEqual(parse("Twin Peaks, 4, sun up by 7:20"), { place: "Twin Peaks", rating: 4, sunUp: "07:20" });
+  assert.deepEqual(parse("Pier 4, 2, up 6:58"), { place: "Pier 4", rating: 2, sunUp: "06:58" });
+  // A bare time, an afternoon, or a time with nothing else isn't taken.
+  for (const caption of ["4, 7:20", "4, sun up 7:75", "4, sun up 1:20", "sun up 7:20", "Pier 4, up 7:20"]) {
+    assert.equal(parse(caption), null, caption);
+  }
 });
 
 test("any other caption is left to Claude", () => {

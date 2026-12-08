@@ -20,7 +20,7 @@ import type { PhotoSource, SourcePhoto } from "./photo-source";
  * alone makes re-runs free.
  */
 
-export const TAG_PROMPT_VERSION = "tag-photo/v1";
+export const TAG_PROMPT_VERSION = "tag-photo/v2";
 
 const DEFAULT_MODEL = "claude-opus-5-5";
 
@@ -45,6 +45,16 @@ const CLOUD_TYPES = [
   "mixed",
 ] as const;
 
+/**
+ * Where the sun's disc is against the skyline in a photo, so the photo's
+ * time can say when the sun came up there (lib/sightings.ts): breaking or
+ * just clear times it, well above or below bounds it, and hidden or out of
+ * frame says nothing.
+ */
+export const SUN_POSITIONS = ["breaking", "just_clear", "well_above", "below", "hidden", "out_of_frame"] as const;
+
+export type SunPosition = (typeof SUN_POSITIONS)[number];
+
 export const PhotoTagSchema = z.object({
   observed_category: z.enum(CATEGORIES),
   category_confidence: z.enum(["low", "medium", "high"]),
@@ -61,6 +71,7 @@ export const PhotoTagSchema = z.object({
   alt_text: z.string().min(1),
   landmarks: z.array(z.string()),
   suggested_place: z.string().nullable(),
+  sun: z.enum(SUN_POSITIONS),
 });
 
 export type PhotoTag = z.infer<typeof PhotoTagSchema>;
@@ -190,6 +201,7 @@ export async function saveTag(
     altText: tag.alt_text,
     suggestedPlace: tag.suggested_place,
     landmarks: tag.landmarks,
+    sun: tag.sun,
     batchId: meta.batchId ?? null,
     ...usage,
     taggedAt: new Date(),

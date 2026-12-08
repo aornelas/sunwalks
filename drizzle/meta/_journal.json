@@ -57,6 +57,13 @@
       "when": 1796511516635,
       "tag": "0007_walk-option",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796702070872,
+      "tag": "0008_sun-sightings",
+      "breakpoints": true
     }
   ]
 }

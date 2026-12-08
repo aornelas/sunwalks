@@ -163,7 +163,7 @@
       <!-- Messages API -->
       <rect class="box-api" x="400" y="272" width="250" height="56" rx="8"/>
       <text x="525" y="294" text-anchor="middle" font-weight="600">Messages API / Batches</text>
-      <text x="525" y="314" text-anchor="middle" class="mono sub">prompts/tag-photo/v1.md + schema</text>
+      <text x="525" y="314" text-anchor="middle" class="mono sub">prompts/tag-photo/v2.md + schema</text>
       <path class="arrow" d="M525,234 L525,272" marker-end="url(#ah)"/>
       <path class="arrow" d="M195,234 L195,300 L400,300" marker-end="url(#ah)"/>
 
@@ -227,7 +227,7 @@
   </div>
 
   <h2 id="tagging">Vision tagging</h2>
-  <p><code>src/lib/tagging.ts</code> sends each photo to Claude with the prompt in <code>prompts/tag-photo/v1.md</code> and gets back:</p>
+  <p><code>src/lib/tagging.ts</code> sends each photo to Claude with the prompt in <code>prompts/tag-photo/v2.md</code> and gets back:</p>
 
   <div class="table-wrap"><table>
     <thead><tr><th>Field</th><th>Used for</th></tr></thead>
@@ -236,6 +236,7 @@
       <tr><td><code>suggested_place</code> + <code>landmarks</code></td><td><strong>Place affinity:</strong> a suggestion from visible landmarks, reusing the owner's place names when one fits</td></tr>
       <tr><td><code>alt_text</code></td><td><strong>Accessibility:</strong> the <code>alt</code> of the full-size photo in every photo view</td></tr>
       <tr><td><code>colours</code>, <code>cloud_type</code>, <code>cloud_cover</code>, <code>drama</code> + <code>drama_reason</code>, <code>mood</code>, <code>vantage</code></td><td><strong>Scoring places</strong>, and search later on</td></tr>
+      <tr><td><code>sun</code></td><td><strong>The visible sunrise:</strong> where the disc is against the skyline (breaking, just clear, well above, below, hidden, out of frame), so the photo's time can say when the sun came up there</td></tr>
     </tbody>
   </table></div>
 
@@ -388,7 +389,7 @@
 
   <h3>What Claude does</h3>
   <div class="choices">
-    <div class="card"><h4>Planning</h4><p><code>recommend.ts</code>, prompt in <code>prompts/recommend-walk/v3.md</code>. Claude reads the owner's preferences through the memory tool, calls the four engine tools, and decides: stated preferences first, then the ranking, then specific past mornings. The answer is structured output, validated, and its spots must be real ones.</p></div>
+    <div class="card"><h4>Planning</h4><p><code>recommend.ts</code>, prompt in <code>prompts/recommend-walk/v4.md</code>. Claude reads the owner's preferences through the memory tool, calls the four engine tools, and decides: stated preferences first, then the ranking, then specific past mornings. The answer is structured output, validated, and its spots must be real ones.</p></div>
     <div class="card"><h4>Filing feedback</h4><p><code>feedback.ts</code>, prompt in <code>prompts/file-feedback/v1.md</code>. Claude reads the existing preferences and edits them with the memory tool, adding, sharpening or replacing rules instead of appending.</p></div>
     <div class="card"><h4>Honest backtests</h4><p>Planning a past date uses only the mornings before it, and answers <code>get_forecast</code> from what was forecast at the time, so the recommender itself can be tested against history.</p></div>
   </div>
@@ -513,8 +514,9 @@
     <div class="card"><h4>Late photos</h4><p>An image sent as a file keeps its EXIF, so it's filed on the morning it was taken. A normal photo goes on the day it was sent, unless the words name another morning ("this is from Tuesday", up to 14 days back), and moves with the report. Its time is a guess (when it was sent if within two hours of sunrise, otherwise sunrise) until you say when you took it. Stored copies keep no metadata, GPS included.</p></div>
     <div class="card"><h4>No report isn't a sleep-in</h4><p><code>/api/cron/morning-nudge</code> asks for the photo only if nothing came in, with a Slept in button. An unanswered nudge leaves the morning unreported, and a sunrise photo later clears a mistaken Slept in.</p></div>
     <div class="card"><h4>The conversation</h4><p>Telegram gives a bot no history, so <code>chat_messages</code> keeps both sides. The last six hours go ahead of each message to Claude, so "12" after "how long home from Rincon Park?" lands with its question. Photos picked in the web app count as the morning's photo, and an import of today's or yesterday's gets the usual buttons.</p></div>
-    <div class="card"><h4>Spots and the schedule</h4><p>Kept from the chat: "Crissy Field is a 10 minute drive and a 15 minute walk", "no school on Nov 11", "summer break June 12 to August 20". Prompt in <code>prompts/walk-buddy/v5.md</code>. <code>/spots</code> and <code>/schedule</code> list what's on file without a Claude call.</p></div>
-    <div class="card"><h4>The weekly summary</h4><p><code>/api/cron/weekly-summary</code> counts the last seven mornings: out, home, slept in and unreported, ratings, the best one, how often forecasts held, and which preferences changed. <code>/plan</code> and <code>/week</code> work on demand.</p></div>
+    <div class="card"><h4>Spots and the schedule</h4><p>Kept from the chat: "Crissy Field is a 10 minute drive and a 15 minute walk", "no school on Nov 11", "summer break June 12 to August 20". Prompt in <code>prompts/walk-buddy/v6.md</code>. <code>/spots</code> and <code>/schedule</code> list what's on file without a Claude call.</p></div>
+    <div class="card"><h4>The visible sunrise</h4><p>The sun clears the hills or rooftops some minutes after the calculated sunrise, depending on the direction it rises, which swings about 60° a year. Each sighting is a point on the spot's skyline (direction, height), and a morning is predicted from the points within 2° of that day's direction (<code>skyline.ts</code>), so November and February share. Sightings (<code>sightings.ts</code>) come from a photo with the camera's time whose tag has the sun breaking or just clear, or from "4, sun up 7:20" and <code>log_sun_sighting</code>, which win. The plan shows the sun-up time and leaves by it, and reach counts the stay from it.</p></div>
+    <div class="card"><h4>The weekly summary</h4><p><code>/api/cron/weekly-summary</code> counts the last seven mornings: out, home, slept in and unreported, ratings, the best one, how often forecasts held, which preferences changed, and how close the sun-up predictions came. <code>/plan</code> and <code>/week</code> work on demand.</p></div>
   </div>
 
   <div class="table-wrap"><table>

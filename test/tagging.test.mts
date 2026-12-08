@@ -24,6 +24,7 @@ const VALID_TAG = {
   alt_text: "Rippled clouds glow orange and pink over a dark city skyline.",
   landmarks: ["Coit Tower"],
   suggested_place: "Telegraph Hill",
+  sun: "just_clear",
 };
 
 function mockMessage(text: string, overrides: Partial<Anthropic.Message> = {}): Anthropic.Message {
@@ -49,6 +50,7 @@ test("a valid response parses, with its usage", () => {
   const { tag, usage } = parseTagResponse(mockMessage(JSON.stringify(VALID_TAG)));
   assert.equal(tag.observed_category, "Stunning");
   assert.equal(tag.suggested_place, "Telegraph Hill");
+  assert.equal(tag.sun, "just_clear");
   assert.deepEqual(usage, { inputTokens: 1800, outputTokens: 240, cacheReadTokens: 900, cacheCreationTokens: 0 });
 });
 
@@ -62,6 +64,13 @@ test("ranges the API can't enforce are enforced after parsing", () => {
   assert.equal(PhotoTagSchema.safeParse({ ...VALID_TAG, cloud_cover: -1 }).success, false);
   assert.equal(PhotoTagSchema.safeParse({ ...VALID_TAG, colours: [{ hex: "orange", name: "orange" }] }).success, false);
   assert.equal(PhotoTagSchema.safeParse({ ...VALID_TAG, colours: [] }).success, false);
+});
+
+test("the sun's position is one of the six words, never free text", () => {
+  assert.equal(PhotoTagSchema.safeParse({ ...VALID_TAG, sun: "rising" }).success, false);
+  const { sun, ...withoutSun } = VALID_TAG;
+  assert.equal(sun, "just_clear");
+  assert.equal(PhotoTagSchema.safeParse(withoutSun).success, false);
 });
 
 test("refusals and truncated responses are errors, not empty tags", () => {
